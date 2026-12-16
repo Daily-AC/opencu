@@ -25,7 +25,7 @@ NODE_BINARY_SHA256 = "e4b5a3af0e05c75de2eae013904145f40fe7fc2a6e6f17510128bf45cc
 NODE = ROOT / ".dependencies/node"
 FORBIDDEN_PARTS = {".runtime", "@oai", "@openai", "openai", "CodexCLI.app", "cua_node", ".git", ".cache"}
 SOURCE_FILES = [
-    "scripts/render-presence.py", "scripts/render-presence.swift", "docs/independent-engine-contract.md",
+    "scripts/render-presence.py", "docs/independent-engine-contract.md",
     "AGENTS.md", "native/Package.swift", "scripts/build-engine.py", "scripts/package-opencu.py",
     "scripts/test-native.py", "scripts/verify-release.py", "scripts/verify-gui.mjs", "tests/native-logic.swift", "tests/worker-transport.swift",
     "skills/opencu/SKILL.md", "docs/opencu-independent-2026-10-12.md",
@@ -195,16 +195,79 @@ def prepare_runtime_receipt(package_root):
     return receipt
 
 
+def package_pure_swift(app, engine, package):
+    """Build a standalone pure-Swift macOS arm64 archive with zero Node.js and zero node_modules."""
+    output = ROOT / "dist/opencu-macos-arm64-pure-swift.tar.gz"
+    output.parent.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".opencu-pure-swift-", dir=output.parent) as temporary:
+        staging = pathlib.Path(temporary)
+        package_root = staging / "opencu"
+        package_root.mkdir()
+        for name in ["bin/opencu", "package.json", "README.md", "LICENSE", ".build/engine-manifest.json"]:
+            target = package_root / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / name, target)
+        shutil.copytree(app, package_root / ".build/OpenCU.app")
+        inspect_contents(package_root)
+        unpacked_bytes = sum(p.stat().st_size for p in package_root.rglob("*") if p.is_file())
+        unpacked_files = sum(1 for p in package_root.rglob("*") if p.is_file())
+        app_bytes = sum(p.stat().st_size for p in (package_root / ".build/OpenCU.app").rglob("*") if p.is_file())
+        manifest = {
+            "schema_version": 1, "name": "opencu", "version": package["version"],
+            "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "platform": "darwin", "arch": "arm64", "minimum_macos": "14.0",
+            "runtime": "pure-swift",
+            "entrypoint": "bin/opencu", "compiler_required": False,
+            "node_included": False, "node_modules_included": False, "public_npm_package_count": 0,
+            "unpacked_bytes": unpacked_bytes, "unpacked_files": unpacked_files, "app_bytes": app_bytes,
+            "engine": engine,
+            "source": "Independent pure-Swift OpenCU engine and native stdio MCP server using macOS frameworks and runtime-checked OS-exported SPI; zero Node.js or npm dependencies",
+            "macos_api_compatibility": "OS-exported SPI availability and behavior can vary across macOS releases",
+            "account_data_included": False, "proprietary_runtime_included": False,
+        }
+        (package_root / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+        candidate = staging / output.name
+        with tarfile.open(candidate, "w:gz", compresslevel=9) as archive:
+            archive.add(package_root, arcname="opencu", filter=archive_member)
+        with tarfile.open(candidate, "r:gz") as archive:
+            names = set(archive.getnames())
+            required = ["bin/opencu", ".build/OpenCU.app/Contents/MacOS/opencu-engine",
+                        ".build/OpenCU.app/Contents/Resources/AppIcon.icns",
+                        ".build/OpenCU.app/Contents/Resources/en.lproj/Presence.strings",
+                        ".build/OpenCU.app/Contents/Resources/zh-Hans.lproj/Presence.strings",
+                        ".build/engine-manifest.json", "manifest.json", "LICENSE", "README.md"]
+            if not all(f"opencu/{name}" in names for name in required):
+                raise SystemExit("Pure-Swift release archive is missing a required runtime component.")
+            if any("node_modules" in pathlib.PurePosixPath(name).parts or ".dependencies" in pathlib.PurePosixPath(name).parts for name in names):
+                raise SystemExit("Pure-Swift release archive must not contain Node.js or node_modules.")
+            if any(FORBIDDEN_PARTS.intersection(pathlib.PurePosixPath(name).parts) for name in names):
+                raise SystemExit("Pure-Swift release archive contains a forbidden legacy or private component.")
+        candidate.replace(output)
+    summary = {
+        "archive": output.name, "bytes": output.stat().st_size, "sha256": sha256(output),
+        "runtime": "pure-swift", "version": package["version"], "minimum_macos": "14.0", "arch": "arm64",
+        "compiler_required": False, "node_included": False, "node_modules_included": False,
+        "app_bytes": app_bytes, "unpacked_bytes": unpacked_bytes, "unpacked_files": unpacked_files,
+        "engine_sha256": engine["executable_sha256"], "proprietary_runtime_included": False,
+    }
+    (output.parent / "opencu-pure-swift-manifest.json").write_text(json.dumps(summary, indent=2) + "\n")
+    print(json.dumps(summary, indent=2))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--prepare-node", action="store_true", help="Only download and verify the pinned public Node.js runtime")
+    parser.add_argument("--pure-swift", action="store_true", help="Package standalone pure-Swift macOS arm64 archive with zero Node.js and zero node_modules")
     args = parser.parse_args()
     if platform.system() != "Darwin" or platform.machine() != "arm64":
         raise SystemExit("This release package is for macOS arm64 (macOS 14 or later).")
-    node = prepare_node()
-    if args.prepare_node:
-        print(json.dumps({"node": str(NODE), **node}, indent=2))
-        return
+    if not args.pure_swift:
+        node = prepare_node()
+        if args.prepare_node:
+            print(json.dumps({"node": str(NODE), **node}, indent=2))
+            return
+    elif args.prepare_node:
+        raise SystemExit("--prepare-node cannot be combined with --pure-swift.")
     app = ROOT / ".build/OpenCU.app"
     executable = app / "Contents/MacOS/opencu-engine"
     if not executable.is_file() or not (ROOT / ".build/engine-manifest.json").is_file():
@@ -213,7 +276,7 @@ def main():
     if sha256(executable) != engine["executable_sha256"]:
         raise SystemExit("Built engine hash differs from its build manifest; rebuild before packaging.")
     native_sources = [ROOT / "native/Package.swift", ROOT / "native/Artwork/AppIcon-1024.png", *sorted(path for path in (ROOT / "native/Resources").rglob("*") if path.is_file()),
-                      ROOT / "scripts/render-presence.py", ROOT / "scripts/render-presence.swift",
+                      ROOT / "scripts/render-presence.py",
                       *sorted((ROOT / "native/Sources").rglob("*.swift"))]
     source_hashes = {str(path.relative_to(ROOT)): sha256(path) for path in native_sources}
     if source_hashes != engine["source_files"]:
@@ -237,6 +300,9 @@ def main():
     designated = subprocess.run(["codesign", "-d", "-r-", str(app)], check=True, capture_output=True, text=True)
     if 'certificate leaf = H"' not in designated.stdout + designated.stderr:
         raise SystemExit("The engine's designated requirement must pin its signing certificate; rebuild with scripts/build-engine.py.")
+    if args.pure_swift:
+        package_pure_swift(app, engine, package)
+        return
     output = ROOT / "dist/opencu-macos-arm64.tar.gz"
     output.parent.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".opencu-package-", dir=output.parent) as temporary:

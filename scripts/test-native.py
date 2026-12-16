@@ -25,6 +25,7 @@ def main() -> int:
             str(root / "tests/tree-filter.swift"), "-o", str(tree_filter),
         ], cwd=root, check=True)
         subprocess.run([str(tree_filter)], cwd=root, check=True, timeout=30)
+
         app_target = Path(directory) / "app-target-tests"
         subprocess.run([
             "xcrun", "swiftc", "-parse-as-library",
@@ -32,6 +33,7 @@ def main() -> int:
             str(root / "tests/app-target.swift"), "-o", str(app_target),
         ], cwd=root, check=True)
         subprocess.run([str(app_target)], cwd=root, check=True, timeout=30)
+
         scope_selection = Path(directory) / "scope-selection-tests"
         subprocess.run([
             "xcrun", "swiftc", "-parse-as-library",
@@ -39,6 +41,7 @@ def main() -> int:
             str(root / "tests/scope-selection.swift"), "-o", str(scope_selection),
         ], cwd=root, check=True)
         subprocess.run([str(scope_selection)], cwd=root, check=True, timeout=30)
+
         transport = Path(directory) / "worker-transport-tests"
         subprocess.run([
             "xcrun", "swiftc", "-parse-as-library",
@@ -46,6 +49,7 @@ def main() -> int:
             str(root / "tests/worker-transport.swift"), "-o", str(transport),
         ], cwd=root, check=True)
         subprocess.run([str(transport)], cwd=root, check=True, timeout=30)
+
         capture = Path(directory) / "capture-policy-tests"
         subprocess.run([
             "xcrun", "swiftc", "-parse-as-library",
@@ -53,34 +57,67 @@ def main() -> int:
             str(root / "tests/agent-desktop-capture.swift"), "-o", str(capture),
         ], cwd=root, check=True)
         subprocess.run([str(capture)], cwd=root, check=True, timeout=30)
+
         localization = Path(directory) / "presence-localization-tests"
         subprocess.run([
             "xcrun", "swiftc", "-parse-as-library",
-            str(sources / "PresenceStrings.swift"), str(sources / "BadgeModel.swift"),
+            str(sources / "PresenceStrings.swift"),
             str(root / "tests/presence-localization.swift"), "-o", str(localization),
         ], cwd=root, check=True)
         subprocess.run([str(localization), str(root / "native/Resources")], cwd=root, check=True, timeout=30)
+
+        change_watcher = Path(directory) / "change-watcher-tests"
+        subprocess.run([
+            "xcrun", "swiftc", "-parse-as-library", "-module-name", "OpenCUChangeWatcherTests",
+            "-target", f"{platform.machine()}-apple-macos14.0",
+            str(sources / "Types.swift"),
+            str(sources / "ChangeWatcher.swift"),
+            str(sources / "BatchRunner.swift"),
+            str(root / "tests/change-watcher.swift"),
+            "-o", str(change_watcher),
+        ], cwd=root, check=True)
+        subprocess.run([str(change_watcher)], cwd=root, check=True, timeout=30)
+
+        mcp_runtime = Path(directory) / "mcp-runtime-tests"
+        subprocess.run([
+            "xcrun", "swiftc", "-parse-as-library",
+            "-target", f"{platform.machine()}-apple-macos14.0",
+            str(sources / "Types.swift"),
+            str(sources / "ChangeWatcher.swift"),
+            str(sources / "ObservationFastPath.swift"),
+            str(sources / "AgentHub.swift"),
+            str(sources / "CaptureSafety.swift"),
+            str(sources / "WorkerTransport.swift"),
+            str(sources / "WorkerLauncher.swift"),
+            str(sources / "MCPProtocol.swift"),
+            str(sources / "SessionRuntime.swift"),
+            str(root / "tests/mcp-runtime.swift"),
+            "-o", str(mcp_runtime),
+        ], cwd=root, check=True)
+        subprocess.run([str(mcp_runtime)], cwd=root, check=True, timeout=30)
+
         executable = Path(directory) / "native-logic-tests"
         compilation = subprocess.run([
             "xcrun", "swiftc", "-parse-as-library", "-module-name", "OpenCULogicTests",
             "-target", f"{platform.machine()}-apple-macos14.0",
             str(sources / "Types.swift"),
+            str(sources / "ChangeWatcher.swift"),
+            str(sources / "BatchRunner.swift"),
+            str(sources / "ObservationFastPath.swift"),
             str(sources / "AgentHub.swift"),
             str(sources / "WorkerTransport.swift"),
             str(sources / "WorkerLauncher.swift"),
-            str(sources / "CompanionBroadcaster.swift"),
             str(sources / "PresenceModel.swift"),
-            str(sources / "PresenceArtwork.swift"),
-            str(sources / "BadgeModel.swift"),
             str(sources / "Keyboard.swift"),
             str(sources / "BackgroundFocus.swift"),
+            str(sources / "OpaqueFocusStealLatch.swift"),
             str(sources / "InputController.swift"),
             str(sources / "AgentDisplayLogic.swift"),
             str(sources / "AgentDesktopLogic.swift"),
             str(sources / "AppNames.swift"),
             str(sources / "CaptureSafety.swift"),
             str(sources / "OnlineDisplays.swift"),
-            str(root / "tests" / "native-logic.swift"),
+            str(root / "tests/native-logic.swift"),
             "-o", str(executable),
         ], cwd=root)
         if compilation.returncode:

@@ -58,9 +58,6 @@ struct PresenceLocalizationChecks {
         expect(en.format(move, "Draft", "Fixture").contains("Move ‘Draft’ from Fixture"), "English format arguments stay in order")
         expect(zh.format("OpenCU is using %@", zh.text("agent desktop")) == "OpenCU 正在使用 agent 桌面", "Menu heading localizes the desktop target as well as its sentence")
         expect(zh.text("OpenCU is stopped") == "OpenCU 已停止", "Menu stopped state is localized")
-        expect(BadgeAction(method: "get_app_state").localized(zh.text) == "读取界面", "Desktop reading badge uses selected locale")
-        expect(BadgeAction(method: "stopped").localized(zh.text) == "已被你停止", "Desktop stopped badge uses selected locale")
-        expect(BadgeAction(method: "click", label: "Fixture").localized(zh.text) == "点击「Fixture」", "Badge action localizes without translating user content")
         print("\(checks) presence/desktop localization checks passed (\(english.count) bilingual keys); no GUI, capture or input")
     }
 }

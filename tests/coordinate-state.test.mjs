@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
-import { CoordinateState, imageSize } from '../src/coordinate-state.mjs';
+import { CoordinateState, imageSize, jpegSize } from '../src/coordinate-state.mjs';
 
 const fixture = JSON.parse(await readFile(new URL('./fixtures/preview-window-response.json', import.meta.url), 'utf8'));
 const app = 'com.apple.Preview';
@@ -105,4 +105,100 @@ test('missing, consumed, wrong-app and later-batch screenshots have a stable ref
   ] }), { code: 'SCREENSHOT_REQUIRED' });
   guard.before('get_app_state', { app });
   assert.throws(() => guard.before('drag', drag), { code: 'SCREENSHOT_REQUIRED' });
+});
+
+function buildSyntheticJpeg({ sofMarker = 0xc0, width = 1107, height = 806, components = 3, scans = 1, includeEoi = true, trailing = Buffer.alloc(0), entropy = Buffer.from([0x12, 0xff, 0x00, 0x34, 0xff, 0xd0, 0x56]) } = {}) {
+  const parts = [Buffer.from([0xff, 0xd8])]; // SOI
+  // APP0 JFIF segment
+  const app0 = Buffer.from([0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00]);
+  parts.push(app0);
+  // SOF0 / SOF2 segment
+  const sofLen = 8 + 3 * components;
+  const sof = Buffer.alloc(2 + sofLen);
+  sof[0] = 0xff; sof[1] = sofMarker;
+  sof.writeUInt16BE(sofLen, 2);
+  sof[4] = 8; // precision
+  sof.writeUInt16BE(height, 5);
+  sof.writeUInt16BE(width, 7);
+  sof[9] = components;
+  for (let c = 0; c < components; c++) {
+    sof[10 + c * 3] = c + 1;
+    sof[11 + c * 3] = 0x11;
+    sof[12 + c * 3] = 0;
+  }
+  parts.push(sof);
+  // One or more SOS scans (progressive SOF2 has multiple scans)
+  for (let s = 0; s < scans; s++) {
+    const sosLen = 6 + 2 * components;
+    const sos = Buffer.alloc(2 + sosLen);
+    sos[0] = 0xff; sos[1] = 0xda;
+    sos.writeUInt16BE(sosLen, 2);
+    sos[4] = components;
+    for (let c = 0; c < components; c++) {
+      sos[5 + c * 2] = c + 1;
+      sos[6 + c * 2] = 0;
+    }
+    sos[5 + components * 2] = 0;
+    sos[6 + components * 2] = 63;
+    sos[7 + components * 2] = 0;
+    parts.push(sos, entropy);
+  }
+  if (includeEoi) parts.push(Buffer.from([0xff, 0xd9]));
+  if (trailing.length) parts.push(trailing);
+  return Buffer.concat(parts);
+}
+
+test('valid SOF0 baseline and SOF2 progressive JPEGs parse exact dimensions and authorize coordinates', () => {
+  const sof0 = buildSyntheticJpeg({ sofMarker: 0xc0, width: 1107, height: 806 });
+  const sof2 = buildSyntheticJpeg({ sofMarker: 0xc2, width: 1280, height: 800, scans: 2 });
+  const gray = buildSyntheticJpeg({ sofMarker: 0xc0, width: 400, height: 300, components: 1 });
+  assert.deepEqual(imageSize(sof0, 'image/jpeg'), { width: 1107, height: 806 });
+  assert.deepEqual(jpegSize(sof0), { width: 1107, height: 806 });
+  assert.deepEqual(imageSize(sof2, 'image/jpeg'), { width: 1280, height: 800 });
+  assert.deepEqual(imageSize(gray), { width: 400, height: 300 });
+
+  const guard = new CoordinateState();
+  const jpegResult = {
+    content: [
+      { type: 'text', text: 'App: "Preview"\nWindow: "Board"\nScreenshot: 1107 x 806 pixels.' },
+      { type: 'image', data: sof0.toString('base64'), mimeType: 'image/jpeg' },
+    ],
+    _meta: { 'opencu/app': { id: app } },
+  };
+  const annotated = observe(guard, { app }, jpegResult);
+  assert.match(annotated.content.at(-1).text, /1107 x 806 pixels.*Board/);
+  assert.throws(() => guard.before('click', { app, x: 1107, y: 10 }), /outside the last screenshot \(1107 x 806 pixels/);
+  assert.doesNotThrow(() => guard.before('click', { app, x: 1106, y: 805 }));
+});
+
+test('counterexample: truncated, corrupted, unsupported-SOF, and mime-mismatched JPEGs fail closed cleanly', () => {
+  const valid = buildSyntheticJpeg({ sofMarker: 0xc0, width: 640, height: 480 });
+  const noEoi = buildSyntheticJpeg({ includeEoi: false });
+  const trailingGarbage = buildSyntheticJpeg({ trailing: Buffer.from([0x00]) });
+  const zeroDim = buildSyntheticJpeg({ width: 0, height: 480 });
+  const noScan = buildSyntheticJpeg({ scans: 0 });
+  const sof3Lossless = buildSyntheticJpeg({ sofMarker: 0xc3, width: 640, height: 480 });
+  const sof9Arith = buildSyntheticJpeg({ sofMarker: 0xc9, width: 640, height: 480 });
+  const truncatedMidStream = valid.subarray(0, valid.length - 1);
+  const truncatedAtFF = Buffer.concat([noEoi, Buffer.from([0xff])]);
+  const badMarkerPadding = Buffer.from('ffd80000ffd9', 'hex');
+
+  for (const bad of [noEoi, trailingGarbage, zeroDim, noScan, sof3Lossless, sof9Arith, truncatedMidStream, truncatedAtFF, badMarkerPadding]) {
+    assert.equal(jpegSize(bad), undefined);
+    assert.equal(imageSize(bad, 'image/jpeg'), undefined);
+    const guard = new CoordinateState();
+    observe(guard, { app }, {
+      content: [
+        { type: 'text', text: 'Window: "Corrupt"' },
+        { type: 'image', data: bad.toString('base64'), mimeType: 'image/jpeg' },
+      ],
+      _meta: { 'opencu/app': { id: app } },
+    });
+    assert.throws(() => guard.before('click', { app, x: 10, y: 10 }), { code: 'SCREENSHOT_REQUIRED' });
+  }
+  // MIME mismatch must fail closed too.
+  const png = Buffer.from(fixture.result.content[1].data, 'base64');
+  assert.equal(imageSize(png, 'image/jpeg'), undefined);
+  assert.equal(imageSize(valid, 'image/png'), undefined);
+  assert.equal(imageSize(valid, 'image/webp'), undefined);
 });

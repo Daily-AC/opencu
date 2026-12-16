@@ -24,6 +24,7 @@ struct OpenCUInputLogicChecks {
                 try await checkDisplayRemoval()
                 try checkAppNames()
                 try await checkMultiAgentCollaboration()
+                try await checkFastPathAndAdaptiveScreenshots()
                 exit(0)
             } catch {
                 FileHandle.standardError.write(Data("FAIL: \(error)\n".utf8))
@@ -232,6 +233,112 @@ struct OpenCUInputLogicChecks {
                 else { try delivery(); expect(true, "Foreground and content-bearing windows retain their input path") }
             }
         }
+        // Fail-closed opaque opt-in policy matrix (outside desktop vs admitted desktop vs focus-steal latch).
+        for frontmost in [false, true] {
+            for unsupportedWindow in [false, true] {
+                for admitted in [false, true] {
+                    for latched in [false, true] {
+                        let delivery = {
+                            try InputController.requireBackgroundDelivery(
+                                isFrontmost: frontmost,
+                                unsupportedWindow: unsupportedWindow,
+                                agentDesktopAdmitted: admitted,
+                                focusStealLatched: latched
+                            )
+                        }
+                        if !frontmost && unsupportedWindow {
+                            if latched {
+                                fails("OPAQUE_FOCUS_STOLE", delivery)
+                            } else if !admitted {
+                                fails("BACKGROUND_INPUT_UNSUPPORTED", delivery)
+                            } else {
+                                try delivery()
+                                expect(true, "Admitted agent_desktop opaque window permitted before latch trips")
+                            }
+                        } else {
+                            try delivery()
+                            expect(true, "Foreground and content-bearing windows unaffected by opaque opt-in policy")
+                        }
+                    }
+                }
+            }
+        }
+        // OpaqueFocusStealState pure state-machine transitions.
+        do {
+            var state = OpaqueFocusStealState()
+            try state.begin(targetPID: 4001, frontmostPID: 1000)
+            expect(!state.hasTrippedActiveGuard, "Normal start does not pre-trip")
+            expect(state.observeFrontmost(pid: 1000, now: 10.0, recentHumanInputSeconds: 5.0) == .none,
+                   "Same frontmost app does not trip")
+            let fin = state.finish(currentFrontmostPID: 1000, now: 10.1, recentHumanInputSeconds: 5.0)
+            expect(!fin.tripped && fin.restorePID == nil && !state.isLatched(pid: 4001),
+                   "Normal background opaque action stays unlatched")
+
+            try state.begin(targetPID: 4001, frontmostPID: 1000)
+            let act1 = state.observeFrontmost(pid: 4001, now: 11.0, recentHumanInputSeconds: 5.0)
+            expect(act1 == .tripAndRestore(previousPID: 1000), "Active steal trips latch and requests restore to prior PID")
+            expect(state.hasTrippedActiveGuard && state.isLatched(pid: 4001), "Target PID is immediately latched")
+            expect(state.observeFrontmost(pid: 4001, now: 11.02, recentHumanInputSeconds: 5.0) == .none,
+                   "Duplicate activation notification is idempotent")
+            let finStolen = state.finish(currentFrontmostPID: 1000, now: 11.1, recentHumanInputSeconds: 5.0)
+            expect(finStolen.tripped && finStolen.restorePID == nil,
+                   "Finish still reports tripped even after prior restore brought previous app back")
+            fails("OPAQUE_FOCUS_STOLE") { try state.begin(targetPID: 4001, frontmostPID: 1000) }
+            state.cancelWatching()
+            expect(state.isLatched(pid: 4001) && !state.isLatched(pid: 4002), "Session latch persists per target PID")
+
+            try state.begin(targetPID: 4002, frontmostPID: 1000)
+            let finPoll = state.finish(currentFrontmostPID: 4002, now: 12.0, recentHumanInputSeconds: 5.0)
+            expect(finPoll == .init(tripped: true, restorePID: 1000) && state.isLatched(pid: 4002),
+                   "Finish poll catches steal and restores previous PID")
+
+            try state.begin(targetPID: 4003, frontmostPID: 1000)
+            expect(state.observeFrontmost(pid: 4003, now: 13.0, recentHumanInputSeconds: 0.15) == .none,
+                   "Recent human click cancels guard without false tripping")
+            let finHuman = state.finish(currentFrontmostPID: 4003, now: 13.1, recentHumanInputSeconds: 0.25)
+            expect(!finHuman.tripped && !state.isLatched(pid: 4003), "Human click leaves target unlatched")
+
+            try state.begin(targetPID: 4004, frontmostPID: 1000)
+            expect(state.observeFrontmost(pid: 2000, now: 14.0, recentHumanInputSeconds: 5.0) == .none,
+                   "Third app activation does not trip")
+            expect(state.observeFrontmost(pid: 4004, now: 14.05, recentHumanInputSeconds: 5.0) == .tripWithoutRestore,
+                   "Steal after third-party activation trips without yanking focus back to stale prior app")
+            expect(state.isLatched(pid: 4004), "Target PID still latches when restore target was cleared")
+
+            try state.begin(targetPID: 4005, frontmostPID: 1000)
+            let finPost = state.finish(currentFrontmostPID: 1000, now: 15.0, recentHumanInputSeconds: 5.0, postWatchSeconds: 2.0)
+            expect(!finPost.tripped && !state.isLatched(pid: 4005), "Clean finish arms post-watch")
+            let delayed = state.observeFrontmost(pid: 4005, now: 15.8, recentHumanInputSeconds: 5.0)
+            expect(delayed == .tripAndRestore(previousPID: 1000) && state.isLatched(pid: 4005),
+                   "Delayed post-action focus steal trips latch and restores prior PID")
+            fails("OPAQUE_FOCUS_STOLE") { try state.begin(targetPID: 4005, frontmostPID: 1000) }
+
+            try state.begin(targetPID: 4006, frontmostPID: 1000)
+            _ = state.finish(currentFrontmostPID: 1000, now: 20.0, recentHumanInputSeconds: 5.0, postWatchSeconds: 2.0)
+            expect(state.observeFrontmost(pid: 4006, now: 22.5, recentHumanInputSeconds: 5.0) == .none && !state.isLatched(pid: 4006),
+                   "Expired post-action watch does not false-trip")
+
+            try state.begin(targetPID: 4007, frontmostPID: 4007)
+            expect(state.activeGuard == nil, "Frontmost target does not arm background steal guard")
+        }
+        do {
+            let frontPID: pid_t = 9001
+            var restoredPIDs: [pid_t] = []
+            var trippedCallbacks = 0
+            let latch = OpaqueFocusStealLatch(
+                observeWorkspace: false,
+                frontmostProvider: { (frontPID, "com.example.userapp") },
+                humanInputAgeProvider: { 10.0 },
+                nowProvider: { 100.0 },
+                restoreFrontmostApp: { pid in restoredPIDs.append(pid); return true }
+            )
+            latch.onTrip = { trippedCallbacks += 1 }
+            let targetPID: pid_t = 9002
+            try latch.checkNotLatched(pid: targetPID)
+            latch.handleActivation(pid: getpid(), bundleID: "dev.opencu.engine")
+            expect(!latch.isLatched(pid: targetPID) && restoredPIDs.isEmpty && trippedCallbacks == 0,
+                   "Presence process activation never triggers opaque focus-steal latch")
+        }
         for frontmost in [false, true] {
             for isPanel in [false, true] {
                 let delivery = { try InputController.requirePointerDelivery(isFrontmost: frontmost, isFilePanel: isPanel) }
@@ -283,90 +390,6 @@ struct OpenCUInputLogicChecks {
         fails("ATTRIBUTE_NOT_SETTABLE") { try InputController.checkSettable(.success, settable: false, attribute: kAXValueAttribute) }
         fails("ACCESSIBILITY_ERROR") { try InputController.checkSettable(.cannotComplete, settable: false, attribute: kAXSelectedTextRangeAttribute) }
         fails("ACCESSIBILITY_PERMISSION_REQUIRED") { try InputController.checkSettable(.apiDisabled, settable: false, attribute: kAXSelectedTextRangeAttribute) }
-        let resources = Bundle(path: CommandLine.arguments[1])!
-        func badgeText(_ action: BadgeAction, _ language: String) -> String {
-            let localized = Bundle(path: resources.path(forResource: language, ofType: "lproj")!)!
-            return action.localized { localized.localizedString(forKey: $0, value: $0, table: "Presence") }
-        }
-        let wording: [(BadgeAction, String, String)] = [
-            (BadgeAction(method: "get_app_state"), "Reading", "读取界面"),
-            (BadgeAction(method: "click"), "Click", "点击"),
-            (BadgeAction(method: "click", label: "Save"), "Click \"Save\"", "点击「Save」"),
-            (BadgeAction(method: "click", doubleClick: true), "Double-click", "双击"),
-            (BadgeAction(method: "click", label: "Save", doubleClick: true), "Double-click \"Save\"", "双击「Save」"),
-            (BadgeAction(method: "click", rightClick: true), "Right-click", "右键点击"),
-            (BadgeAction(method: "click", label: "Save", rightClick: true), "Right-click \"Save\"", "右键点击「Save」"),
-            (BadgeAction(method: "click", menuPath: ["File", "Save"]), "Choose \"File › Save\"", "选择菜单「File › Save」"),
-            (BadgeAction(method: "type_text", text: "hello", secure: false), "Type \"hello\"", "输入「hello」"),
-            (BadgeAction(method: "paste", text: "hello", secure: false), "Type \"hello\"", "输入「hello」"),
-            (BadgeAction(method: "press_key", key: "super+a"), "Press ⌘A", "按下 ⌘A"),
-            (BadgeAction(method: "scroll"), "Scroll", "滚动"),
-            (BadgeAction(method: "drag"), "Drag", "拖动"),
-            (BadgeAction(method: "set_value", label: "Filename"), "Set \"Filename\"", "设置「Filename」"),
-            (BadgeAction(method: "select_text", text: "never display selection"), "Select text", "选中文字"),
-            (BadgeAction(method: "perform_secondary_action", label: "Show Menu"), "Perform \"Show Menu\"", "执行「Show Menu」"),
-            (BadgeAction(method: "activate_app"), "Bring to front", "切到前台"),
-            (BadgeAction(method: "stopped"), "Stopped by you", "已被你停止")]
-        for (action, english, chinese) in wording {
-            expect(badgeText(action, "en") == english, "English badge wording: \(english)")
-            expect(badgeText(action, "zh-Hans") == chinese, "Chinese badge wording: \(chinese)")
-        }
-        for method in ["type_text", "paste"] {
-            for secure: Bool? in [true, nil] {
-                let action = BadgeAction(method: method, text: "secret👨‍👩‍👧‍👦", secure: secure)
-                expect(action.argument == "7", "Secure or unknown focus stores count only, counted as composed characters")
-                expect(badgeText(action, "en") == "Type 7 characters", "Secure text never reaches English display")
-                expect(badgeText(action, "zh-Hans") == "输入 7 个字符", "Secure text never reaches Chinese display")
-            }
-            let sixteen = String(repeating: "👨‍👩‍👧‍👦", count: 16)
-            expect(BadgeAction(method: method, text: sixteen, secure: false).argument == sixteen, "16 characters have no ellipsis")
-            expect(BadgeAction(method: method, text: sixteen + "secret", secure: false).argument == sixteen + "…", "Long input retains only first 16 composed characters")
-        }
-        expect(BadgeAction.isSecure(role: "AXSecureTextField", subrole: nil), "Secure role recognized")
-        expect(BadgeAction.isSecure(role: "AXTextField", subrole: "AXSecureTextField"), "Secure subrole recognized")
-        expect(!BadgeAction.isSecure(role: "AXTextField", subrole: "AXSearchField"), "Search field is not secure")
-        expect(BadgeAction(method: "set_value", text: "secret", secure: true).argument == nil, "Set value never previews its value")
-        expect(BadgeAction.singleLine("line1\nline2\tend") == "line1 line2 end", "Badge is always single line")
-        for (key, symbol) in [("shift+super+s", "⇧⌘S"), ("Cmd+Shift+s", "⇧⌘S"), ("Return", "↩︎"),
-                              ("Tab", "⇥"), ("Escape", "⎋"), ("ctrl+alt+delete", "⌃⌥⌦"),
-                              ("super++", "⌘+"), ("ISO_Left_Tab", "⇧⇥"), ("super+super+a", "⌘A")] {
-            expect(BadgeAction.keySymbols(key) == symbol, "Mac key notation: \(key)")
-        }
-        let badgeWindow = CGRect(x: -500, y: -300, width: 720, height: 500)
-        let badge = BadgeLayout(window: badgeWindow, titleBarHeight: nil, textWidth: 60)
-        expect(badge.frame.height == 22 && badge.frame.width == 95, "Badge height and exact padding/gap/glyph budget")
-        expect(badge.frame.maxX == badgeWindow.maxX - 10 && badge.frame.minY == badgeWindow.minY + 3, "Fallback 28pt title bar; 10pt right inset")
-        expect(BadgeLayout(window: badgeWindow, titleBarHeight: 52, textWidth: 60).frame.minY == badgeWindow.minY + 15, "AX toolbar vertical centering")
-        expect(BadgeLayout(window: badgeWindow, titleBarHeight: nil, textWidth: 1000).frame.width == 324, "Long label capped to 45 percent")
-        for width: CGFloat in [259, 260] {
-            let layout = BadgeLayout(window: CGRect(x: 0, y: 0, width: width, height: 200), titleBarHeight: nil, textWidth: 100)
-            expect(layout.glyphOnly == (width < 260), "Glyph-only threshold is strictly below 260pt")
-            if width < 260 { expect(layout.frame.width == 29, "Glyph only keeps 8pt left and 10pt right padding") }
-        }
-        expect(BadgeLayout.titleHeight(window: badgeWindow, toolbar: CGRect(x: -500, y: -300, width: 720, height: 52), title: nil) == 52,
-               "AX toolbar measures title region")
-        expect(BadgeLayout.titleHeight(window: badgeWindow, toolbar: nil, title: CGRect(x: -300, y: -292, width: 100, height: 12)) == 28,
-               "AX title centre measures title region")
-        expect(BadgeLayout.titleHeight(window: badgeWindow, toolbar: CGRect(x: 0, y: 100, width: 100, height: 200), title: nil) == nil,
-               "Content toolbar cannot masquerade as window title bar")
-        var lifetime = BadgeLifetime()
-        expect(lifetime.opacity(at: 0) == 0, "No badge before a window call")
-        lifetime.call(target: "1:2", now: 10)
-        expect(lifetime.opacity(at: 13) == 1, "Badge holds for exactly 3 seconds")
-        expect(abs(lifetime.opacity(at: 13.1) - 0.5) < 0.0001, "Fade halfway at 100ms")
-        expect(lifetime.opacity(at: 13.201) == 0, "Fade completes after 200ms")
-        lifetime.call(target: "1:2", now: 20)
-        expect(lifetime.opacity(at: 22.99) == 1, "Next call renews lifetime")
-        lifetime.hide()
-        expect(lifetime.opacity(at: 21) == 0, "Target change hides without fading")
-        lifetime.call(target: "2:3", now: 30); lifetime.stop(now: 40)
-        expect(lifetime.opacity(at: 42.999) == 1 && lifetime.opacity(at: 43) == 0, "Stop shows for 3 seconds then hides")
-        lifetime.call(target: "2:3", now: 42)
-        expect(lifetime.stopped && lifetime.opacity(at: 43) == 0, "Reads after Stop cannot overwrite or prolong it")
-        lifetime.disconnect()
-        expect(lifetime.opacity(at: 41) == 0, "Disconnect immediately removes stopped badge")
-        lifetime.call(target: "3:4", now: 44)
-        expect(lifetime.opacity(at: 44) == 0, "Disconnected callbacks cannot reshow badge")
         expect(FocusGuard.isPresenceProcess(pid: getpid(), bundleID: nil), "Own process is never a foreground restoration target")
         expect(FocusGuard.isPresenceProcess(pid: -1, bundleID: "dev.opencu.engine"), "Separate setup process is a person's focus choice")
         expect(!FocusGuard.isPresenceProcess(pid: -1, bundleID: "dev.opencu.fixture"), "Ordinary target remains guarded")
@@ -379,31 +402,26 @@ struct OpenCUInputLogicChecks {
         }
         fails("INVALID_ARGUMENT") { _ = try waitMilliseconds([:]) }
         expect(PresenceState.requiresPermissionToContinue("wait", screenshot: false), "Wait participates in stop cancellation")
+        expect(PresenceState.requiresPermissionToContinue("wait_for_change", screenshot: false), "wait_for_change participates in stop cancellation")
+        expect(PresenceState.requiresPermissionToContinue("run_actions", screenshot: false), "run_actions participates in stop cancellation")
         var presence = PresenceState()
-        expect(!presence.menuVisible(at: 0) && !presence.cursorVisible(at: 0), "No presence before app calls")
+        expect(!presence.menuVisible(at: 0), "No status item before app calls")
         presence.call(target: "fixture", now: 10)
         presence.finished(now: 10)
-        presence.pointer(now: 11)
         expect(presence.menuVisible(at: 24.999), "Menu remains before 15-second deadline")
         expect(!presence.menuVisible(at: 25), "Menu expires exactly at 15 seconds")
-        expect(presence.cursorVisible(at: 13.999), "Cursor remains before 3-second deadline")
-        expect(!presence.cursorVisible(at: 14), "Cursor expires exactly at 3 seconds")
+        expect(abs((presence.menuDismissDelay(at: 23.0) ?? -1) - 2.0) < 0.001, "One-shot menu dismiss schedules exact remaining delay")
         presence.call(target: "fixture", now: 20)
         presence.finished(now: 20)
         expect(presence.menuVisible(at: 34.999), "Subsequent calls extend menu visibility")
         var longCall = PresenceState()
         longCall.call(target: "fixture", now: 0)
-        expect(longCall.menuVisible(at: 30), "Stop remains accessible throughout a long in-flight operation")
+        expect(longCall.menuVisible(at: 30) && longCall.menuDismissDelay(at: 30) == nil, "Stop remains accessible throughout a long in-flight operation")
         longCall.finished(now: 30)
         expect(longCall.menuVisible(at: 44.999) && !longCall.menuVisible(at: 45), "Idle timeout starts after the operation finishes")
-        presence.pointer(now: 21)
-        presence.call(target: "other", now: 22)
-        expect(!presence.cursorVisible(at: 22), "Changing target hides cursor")
-        presence.pointer(now: 23)
         presence.stop()
-        expect(!presence.cursorVisible(at: 23), "Stop hides cursor immediately")
-        for method in ["wait", "click", "drag", "press_key", "type_text", "paste", "scroll", "set_value", "select_text",
-                       "perform_secondary_action", "activate_app"] {
+        for method in ["wait", "wait_for_change", "run_actions", "click", "drag", "press_key", "type_text", "paste", "scroll",
+                       "set_value", "select_text", "perform_secondary_action", "activate_app"] {
             fails("STOPPED_BY_PERSON") { try presence.requireAllowed(method) }
         }
         fails("STOPPED_BY_PERSON") { try presence.requireAllowed("get_app_state", screenshot: true) }
@@ -411,30 +429,22 @@ struct OpenCUInputLogicChecks {
             fails("STOPPED_BY_PERSON") { try presence.requireAllowed(method) }
         }
         for method in ["get_app_state", "doctor", "list_apps", "agent_desktop_status", "agent_desktop_stop"] { try presence.requireAllowed(method) }
-        presence.call(target: "other", now: 30); presence.pointer(now: 30)
-        expect(presence.stopped && !presence.cursorVisible(at: 30), "Calls cannot clear the stop latch")
+        presence.call(target: "other", now: 30)
+        expect(presence.stopped, "Calls cannot clear the stop latch")
         presence.disconnect()
-        expect(!presence.menuVisible(at: 30) && !presence.cursorVisible(at: 30), "Disconnect removes both indicators")
+        expect(!presence.menuVisible(at: 30), "Disconnect removes status item")
         var disconnected = PresenceState()
-        disconnected.call(target: "fixture", now: 0); disconnected.pointer(now: 0); disconnected.disconnect()
-        disconnected.call(target: "fixture", now: 1); disconnected.pointer(now: 1)
-        expect(!disconnected.menuVisible(at: 1) && !disconnected.cursorVisible(at: 1), "Queued callbacks cannot reshow after EOF")
+        disconnected.call(target: "fixture", now: 0); disconnected.disconnect()
+        disconnected.call(target: "fixture", now: 1)
+        expect(!disconnected.menuVisible(at: 1), "Queued callbacks cannot reshow after EOF")
         try PresenceState().requireAllowed("click")
         expect(!PresenceState().stopped, "New connection starts fresh")
-        let motion = CursorMotion(start: CGPoint(x: -200, y: 50), end: CGPoint(x: 100, y: 200), began: 10)
-        expect(motion.point(at: 9) == motion.start && motion.point(at: 10) == motion.start, "Animation starts at previous point")
-        expect(motion.point(at: 10.25) == motion.end && motion.point(at: 11) == motion.end, "Animation clamps to exact endpoint")
-        expect(motion.point(at: 10.125).x == 62.5, "Cubic ease-out midpoint")
-        expect(CursorMotion.press(at: 1, began: 1) == 0 && CursorMotion.press(at: 2, began: 1) == 0, "Press pulse returns to rest")
-        expect(abs(CursorMotion.press(at: 1.15, began: 1) - 1) < 0.0001, "Press pulse peaks halfway")
         for scale: CGFloat in [1, 2] {
             let bounds = CGRect(x: -800, y: -300, width: 600, height: 400)
-            let point = CursorMotion.screenPoint(pixel: CGPoint(x: 150 * scale, y: 100 * scale),
-                                                  pixels: CGSize(width: 600 * scale, height: 400 * scale), bounds: bounds)
+            let point = ScreenGeometry.screenPoint(pixel: CGPoint(x: 150 * scale, y: 100 * scale),
+                                                   pixels: CGSize(width: 600 * scale, height: 400 * scale), bounds: bounds)
             expect(point == CGPoint(x: -650, y: -200), "Screenshot pixels map to screen points at 1x and 2x on secondary display")
         }
-        expect(CursorMotion.appKitRect(CGRect(x: -650, y: -200, width: 60, height: 60), primaryHeight: 900)
-               == CGRect(x: -650, y: 1040, width: 60, height: 60), "AppKit conversion uses primary-display origin")
         for ax in [false, true] { for screen in [false, true] { for reconnect in [false, true] {
             expect(PermissionStatus(accessibility: ax, screenRecording: screen, reconnect: reconnect).ready == (ax && screen && !reconnect),
                    "Ready requires both grants and no restart")
@@ -770,277 +780,24 @@ struct OpenCUInputLogicChecks {
             checked += 1
         }
 
-        // 1. Palette & config path expansion / sanitization checks.
-        let expectedPalette: [(Int, String, String)] = [
-            (0, "#FF6B9D", "Agent 1"),
-            (1, "#38BDF8", "Agent 2"),
-            (2, "#F59E0B", "Agent 3"),
-            (3, "#34D399", "Agent 4"),
-            (4, "#A78BFA", "Agent 5"),
-            (5, "#FB7185", "Agent 6"),
-        ]
-        for (slot, hex, name) in expectedPalette {
-            let entry = AgentSlotPalette.entry(for: slot)
-            try expect(entry.slot == slot && entry.hex == hex && entry.defaultName == name, "Palette slot \(slot)")
-        }
+        // 1. Config path expansion & lock path checks.
         let envDefaults = ["HOME": "/tmp/fake-home"]
         try expect(AgentConfig.hubDirectory(environment: envDefaults) == "/tmp/fake-home/.opencu/hub", "Default hub dir")
-        try expect(AgentConfig.eventSocketPath(environment: envDefaults) == "/tmp/fake-home/.ibuki-pet/opencu.sock", "Default event sock")
         try expect(AgentConfig.hubDirectory(environment: ["HOME": "/tmp/fake-home", "OPENCU_HUB_DIR": "~/custom/hub"]) == "/tmp/fake-home/custom/hub", "Tilde hub dir")
-        try expect(AgentConfig.eventSocketPath(environment: ["HOME": "/tmp/fake-home", "OPENCU_EVENT_SOCK": "~/custom/ev.sock"]) == "/tmp/fake-home/custom/ev.sock", "Tilde event sock")
-        try expect(AgentConfig.forwardedEnvironmentKeys.contains("IBUKI_HOME"), "IBUKI_HOME forwarded to launchd worker environment")
-        try expect(
-            AgentConfig.eventSocketPath(environment: ["HOME": "/tmp/fake-home", "IBUKI_HOME": "/tmp/custom-ibuki"]) == "/tmp/custom-ibuki/opencu.sock",
-            "IBUKI_HOME auto-discovers $IBUKI_HOME/opencu.sock when OPENCU_EVENT_SOCK is unset"
-        )
-        try expect(
-            AgentConfig.eventSocketPath(environment: ["HOME": "/tmp/fake-home", "IBUKI_HOME": "~/my-ibuki"]) == "/tmp/fake-home/my-ibuki/opencu.sock",
-            "IBUKI_HOME expands ~/ prefix cleanly"
-        )
-        try expect(
-            AgentConfig.eventSocketPath(environment: ["HOME": "/tmp/fake-home", "OPENCU_EVENT_SOCK": "   ", "IBUKI_HOME": "/tmp/custom-ibuki"]) == "/tmp/custom-ibuki/opencu.sock",
-            "Blank OPENCU_EVENT_SOCK falls back to $IBUKI_HOME/opencu.sock"
-        )
-        try expect(
-            AgentConfig.eventSocketPath(environment: ["HOME": "/tmp/fake-home", "IBUKI_HOME": "   "]) == "/tmp/fake-home/.ibuki-pet/opencu.sock",
-            "Blank IBUKI_HOME falls back to ~/.ibuki-pet/opencu.sock"
-        )
-        try expect(
-            AgentConfig.eventSocketPath(environment: [
-                "HOME": "/tmp/fake-home",
-                "IBUKI_HOME": "/tmp/custom-ibuki",
-                "OPENCU_EVENT_SOCK": "/tmp/explicit-override.sock",
-            ]) == "/tmp/explicit-override.sock",
-            "Explicit OPENCU_EVENT_SOCK takes precedence over IBUKI_HOME"
-        )
+        try expect(ProcessLiveness.alive(getpid()), "Current process is alive")
+        try expect(!ProcessLiveness.alive(-1), "Negative PID is not alive")
 
-        // Short /tmp root so AF_UNIX sun_path (< 104 bytes) always fits comfortably.
         let shortRoot = URL(fileURLWithPath: "/tmp/ocu-\(UUID().uuidString.prefix(8))", isDirectory: true)
         try FileManager.default.createDirectory(at: shortRoot, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: shortRoot) }
 
         let hubDir = shortRoot.appendingPathComponent("hub").path
-        var livePIDs: Set<pid_t> = [2001, 2002, 2003, 2004, 2005, 2006, 2007]
+        let hub = AgentHub(hubDirectory: hubDir)
+        let clipLock = hub.clipboardLockPath
+        let pidLockA = hub.pidLockPath(4321)
+        let pidLockB = hub.pidLockPath(8765)
 
-        // Seed a stale dead PID record claiming slot 0; registration must clean it and reclaim slot 0.
-        let agentsDir = (hubDir as NSString).appendingPathComponent("agents")
-        try FileManager.default.createDirectory(atPath: agentsDir, withIntermediateDirectories: true)
-        let staleRecord = AgentRecord(pid: 999991, agentId: "stale-0", agentName: "Agent 1", agentColor: "#FF6B9D",
-                                      slot: 0, explicitName: false, windowID: 88, targetPID: 4321, updatedAtMs: 1)
-        try JSONEncoder().encode(staleRecord).write(to: URL(fileURLWithPath: (agentsDir as NSString).appendingPathComponent("999991.json")))
-
-        var hubs: [AgentHub] = []
-        for index in 0..<6 {
-            let pid = pid_t(2001 + index)
-            let hub = AgentHub(hubDirectory: hubDir, selfPID: pid, environment: ["HOME": shortRoot.path], isAlive: { livePIDs.contains($0) })
-            let id = hub.register()
-            try expect(id.slot == index, "Deterministic slot \(index) assigned to PID \(pid)")
-            try expect(id.agentColor == expectedPalette[index].1, "Slot \(index) color matches palette")
-            try expect(id.agentName == expectedPalette[index].2, "Slot \(index) name matches palette")
-            try expect(id.agentId == "opencu-\(pid)", "Default agentId uses worker PID")
-            if index == 0 {
-                try expect(!FileManager.default.fileExists(atPath: (agentsDir as NSString).appendingPathComponent("999991.json")),
-                           "Stale dead PID record cleaned on registration")
-                try expect(!hub.shouldShowCursorTag(forceRefresh: true), "Solo unnamed agent hides redundant cursor tag")
-            } else if index == 1 {
-                try expect(hubs[0].shouldShowCursorTag(forceRefresh: true), "First agent shows cursor tag once sibling joins")
-                try expect(hub.shouldShowCursorTag(forceRefresh: true), "Second agent shows cursor tag when multiple agents active")
-            }
-            hubs.append(hub)
-        }
-
-        // Simulate PID 2003 (slot 2) crashing without unregistering; PID 2007 must clean it and reclaim slot 2!
-        livePIDs.remove(2003)
-        let customEnv = [
-            "HOME": shortRoot.path,
-            "OPENCU_AGENT_ID": "reviewer-bot",
-            "OPENCU_AGENT_NAME": "Reviewer\nBot",
-            "OPENCU_AGENT_COLOR": "#38bdf8",
-        ]
-        let replacement = AgentHub(hubDirectory: hubDir, selfPID: 2007, environment: customEnv, isAlive: { livePIDs.contains($0) })
-        let repID = replacement.register()
-        try expect(repID.slot == 2, "Crashed agent's slot 2 deterministically reclaimed")
-        try expect(repID.agentId == "reviewer-bot", "Custom OPENCU_AGENT_ID preserved")
-        try expect(repID.agentName == "Reviewer Bot" && repID.explicitName, "Custom OPENCU_AGENT_NAME sanitized and marked explicit")
-        try expect(repID.agentColor == "#38BDF8", "Custom OPENCU_AGENT_COLOR normalized to uppercase #RRGGBB")
-
-        // 2. Shared-window peer placement & non-overlapping BadgeLayout checks.
-        hubs[0].updateTarget(windowID: 88, targetPID: 4321)
-        hubs[1].updateTarget(windowID: 88, targetPID: 4321)
-        replacement.updateTarget(windowID: 88, targetPID: 4321)
-        hubs[3].updateTarget(windowID: 99, targetPID: 5555)
-
-        let p0 = hubs[0].peerPlacement(for: 88, forceRefresh: true)
-        let p1 = hubs[1].peerPlacement(for: 88, forceRefresh: true)
-        let p2 = replacement.peerPlacement(for: 88, forceRefresh: true)
-        let pOther = hubs[3].peerPlacement(for: 99, forceRefresh: true)
-        try expect(p0.peerCount == 3 && p0.peerIndex == 0, "Slot 0 is peerIndex 0 on shared window 88")
-        try expect(p1.peerCount == 3 && p1.peerIndex == 1, "Slot 1 is peerIndex 1 on shared window 88")
-        try expect(p2.peerCount == 3 && p2.peerIndex == 2, "Slot 2 is peerIndex 2 on shared window 88")
-        try expect(pOther.peerCount == 1 && pOther.peerIndex == 0, "Agent on window 99 stays solo on its own window")
-
-        for width in [CGFloat(960), 720, 420, 240] {
-            let win = CGRect(x: 100, y: 80, width: width, height: 600)
-            for peerCount in 2...6 {
-                let widths: [CGFloat] = [24, 150, 60, 190, 40, 110]
-                var frames: [CGRect] = []
-                for rank in 0..<peerCount {
-                    let layout = BadgeLayout(window: win, titleBarHeight: 28, textWidth: widths[rank],
-                                             peerIndex: rank, peerCount: peerCount)
-                    try expect(layout.frame.width >= 29 && layout.frame.height == 22, "Badge dimensions valid")
-                    for previous in frames {
-                        try expect(!previous.intersects(layout.frame),
-                                   "Badges never overlap (window width \(width), peers \(peerCount), rank \(rank))")
-                    }
-                    frames.append(layout.frame)
-                }
-            }
-        }
-
-        // Waiting-turn pointer & badge persistence checks.
-        var pState = PresenceState()
-        pState.call(target: "4321", now: 10)
-        pState.pointer(now: 10)
-        try expect(!pState.cursorVisible(at: 14), "Normal cursor hides after 3 seconds")
-        pState.pointer(now: 20)
-        pState.setWaitingTurn(true, now: 20.5)
-        try expect(pState.cursorVisible(at: 29.0), "Waiting-turn cursor remains visible while waiting for peer turn")
-        pState.setWaitingTurn(false, now: 29.0)
-        try expect(pState.cursorVisible(at: 31.0) && !pState.cursorVisible(at: 32.5), "Cursor resumes normal 3s fade after turn acquired")
-
-        var bLife = BadgeLifetime()
-        bLife.call(target: "4321:88", now: 10)
-        bLife.setWaitingTurn(true, now: 10.5)
-        try expect(bLife.opacity(at: 19.0) == 1, "Badge stays visible during waitingTurn")
-        bLife.setWaitingTurn(false, now: 19.0)
-        try expect(bLife.opacity(at: 22.5) == 0, "Badge fades normally after waitingTurn clears")
-
-        for hub in hubs { hub.unregister() }
-        replacement.unregister()
-
-        // 3. Real AF_UNIX SOCK_DGRAM NDJSON companion broadcast & strict privacy checks.
-        let sockPath = shortRoot.appendingPathComponent("opencu.sock").path
-        let serverFD = Darwin.socket(AF_UNIX, SOCK_DGRAM, 0)
-        try expect(serverFD >= 0, "Create test SOCK_DGRAM listener")
-        defer { _ = Darwin.close(serverFD); _ = Darwin.unlink(sockPath) }
-        _ = Darwin.fcntl(serverFD, F_SETFL, Darwin.fcntl(serverFD, F_GETFL) | O_NONBLOCK)
-        var bindAddr = sockaddr_un()
-        bindAddr.sun_family = sa_family_t(AF_UNIX)
-        let sockBytes = Array(sockPath.utf8)
-        withUnsafeMutableBytes(of: &bindAddr.sun_path) { raw in
-            raw.initializeMemory(as: UInt8.self, repeating: 0)
-            for (idx, b) in sockBytes.enumerated() { raw[idx] = b }
-        }
-        let bindLen = socklen_t(MemoryLayout.offset(of: \sockaddr_un.sun_path)! + sockBytes.count + 1)
-        bindAddr.sun_len = UInt8(bindLen)
-        let bound = withUnsafePointer(to: &bindAddr) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(serverFD, $0, bindLen) }
-        }
-        try expect(bound == 0, "Bind test SOCK_DGRAM socket at \(sockPath)")
-
-        let broadcaster = CompanionBroadcaster(socketPath: sockPath)
-        let testIdentity = AgentIdentity(
-            pid: 4242,
-            agentId: "opencu-4242",
-            agentName: "Coder",
-            agentColor: "#FF6B9D",
-            rgb: AgentSlotPalette.entry(for: 0).rgb,
-            slot: 0,
-            explicitName: true
-        )
-        broadcaster.activate(identity: testIdentity)
-        let testApp = CompanionApp(pid: 4321, bundleId: "com.apple.Notes", name: "Notes")
-        let testWin = CompanionWindow(id: 88, bounds: CGRect(x: 120, y: 80, width: 900, height: 640))!
-        _ = broadcaster.send(CompanionEventPayload(identity: testIdentity, event: .observed, app: testApp, window: testWin))
-        broadcaster.waitingTurn(identity: testIdentity, app: testApp, window: testWin, kind: .click)
-        let dragFrom = CompanionPoint(x: 300, y: 320)!
-        let dragTo = CompanionPoint(x: 620, y: 320)!
-        broadcaster.actionStart(
-            identity: testIdentity,
-            app: testApp,
-            window: testWin,
-            action: CompanionAction(kind: .drag, point: dragFrom, from: dragFrom, to: dragTo, progress: 0.0)
-        )
-        for step in [1, 10, 20] {
-            let p = Double(step) / 20.0
-            let cur = CompanionPoint(x: 300 + 320 * p, y: 320)!
-            _ = broadcaster.send(CompanionEventPayload(
-                identity: testIdentity,
-                event: .pointerMove,
-                app: testApp,
-                window: testWin,
-                action: CompanionAction(kind: .drag, point: cur, from: dragFrom, to: dragTo, progress: p)
-            ))
-        }
-        broadcaster.actionDone(
-            identity: testIdentity,
-            app: testApp,
-            window: testWin,
-            action: CompanionAction(kind: .drag, point: dragTo, from: dragFrom, to: dragTo, progress: 1.0)
-        )
-        broadcaster.actionStart(identity: testIdentity, app: testApp, window: testWin, action: CompanionAction(kind: .paste))
-        broadcaster.actionDone(identity: testIdentity, app: testApp, window: testWin, action: CompanionAction(kind: .paste))
-        broadcaster.stopped(identity: testIdentity)
-        broadcaster.disconnect(identity: testIdentity)
-
-        var receivedLines: [String] = []
-        var recvBuf = [UInt8](repeating: 0, count: 4096)
-        while true {
-            let n = Darwin.recv(serverFD, &recvBuf, recvBuf.count, 0)
-            if n <= 0 { break }
-            try expect(n <= CompanionBroadcaster.maxDatagramBytes, "Datagram <= 2048 bytes")
-            try expect(recvBuf[n - 1] == 0x0A, "Datagram is newline-delimited NDJSON")
-            receivedLines.append(String(decoding: recvBuf.prefix(n), as: UTF8.self))
-        }
-        try expect(receivedLines.count == 12, "All 12 lifecycle datagrams received losslessly")
-
-        let allowedTopKeys: Set<String> = ["v", "ts", "coordSpace", "agentId", "agentName", "agentColor", "slot", "event", "app", "window", "action"]
-        let forbiddenKeys: Set<String> = ["text", "value", "key", "title", "url", "label", "screenshot", "clipboard", "password", "path"]
-        var seenEvents: [String] = []
-        var dragProgresses: [Double] = []
-        for rawLine in receivedLines {
-            let trimmed = rawLine.trimmingCharacters(in: .newlines)
-            let obj = try JSONSerialization.jsonObject(with: Data(trimmed.utf8)) as? [String: Any]
-            try expect(obj != nil, "Valid JSON object datagram")
-            let dict = obj!
-            try expect(Set(dict.keys).isSubset(of: allowedTopKeys), "No unknown top-level keys for serde(deny_unknown_fields)")
-            try expect(Set(dict.keys).isDisjoint(with: forbiddenKeys), "Zero forbidden secret keys at top level")
-            try expect(dict["v"] as? Int == 1, "Schema v == 1")
-            try expect(dict["coordSpace"] as? String == "cg_points_top_left", "coordSpace == cg_points_top_left")
-            try expect(dict["agentId"] as? String == "opencu-4242" && dict["agentName"] as? String == "Coder", "Agent identity fields")
-            try expect(dict["agentColor"] as? String == "#FF6B9D" && dict["slot"] as? Int == 0, "Agent color and slot")
-            seenEvents.append(dict["event"] as? String ?? "")
-            if let appDict = dict["app"] as? [String: Any] {
-                try expect(Set(appDict.keys).isSubset(of: ["pid", "bundleId", "name"]), "Strict app keys")
-                try expect(Set(appDict.keys).isDisjoint(with: forbiddenKeys), "No secret keys in app")
-            }
-            if let winDict = dict["window"] as? [String: Any] {
-                try expect(Set(winDict.keys) == ["id", "x", "y", "width", "height"], "Strict window keys")
-            }
-            if let actDict = dict["action"] as? [String: Any] {
-                try expect(Set(actDict.keys).isSubset(of: ["kind", "point", "from", "to", "progress"]), "Strict action keys")
-                try expect(Set(actDict.keys).isDisjoint(with: forbiddenKeys), "No text/value/key in action")
-                if dict["event"] as? String == "pointer_move", let prog = actDict["progress"] as? Double {
-                    dragProgresses.append(prog)
-                }
-            }
-        }
-        try expect(seenEvents.first == "connected" && seenEvents.last == "disconnected", "Connected first and disconnected last")
-        try expect(seenEvents.contains("observed") && seenEvents.contains("waiting_turn") && seenEvents.contains("stopped"), "All event kinds emitted")
-        try expect(dragProgresses == [0.05, 0.5, 1.0], "Drag pointer_move emits exact progress steps")
-
-        // Missing socket (ibuki not running) must never block or throw.
-        let missingBroadcaster = CompanionBroadcaster(socketPath: shortRoot.appendingPathComponent("nonexistent/opencu.sock").path)
-        let beforeMissing = AdvisoryFileLock.monotonicNow
-        missingBroadcaster.activate(identity: testIdentity)
-        try expect(AdvisoryFileLock.monotonicNow - beforeMissing < 0.05, "Missing socket returns immediately without blocking")
-
-        // 4. AdvisoryFileLock coordination: clipboard lock serialization, cross-app parallelism & same-app queuing.
-        let locksDir = (hubDir as NSString).appendingPathComponent("locks")
-        let clipLock = (locksDir as NSString).appendingPathComponent("clipboard.lock")
-        let pidLockA = (locksDir as NSString).appendingPathComponent("pid-4321.lock")
-        let pidLockB = (locksDir as NSString).appendingPathComponent("pid-8765.lock")
-
+        // 2. AdvisoryFileLock coordination: clipboard serialization, cross-app parallelism & same-app queuing.
         var eventsOrder: [String] = []
         var clipContended = false
         let clipLease1 = try await AdvisoryFileLock.acquire(
@@ -1066,7 +823,6 @@ struct OpenCUInputLogicChecks {
         try expect(eventsOrder == ["clip1-acquired", "clip1-releasing", "clip2-acquired"], "Clipboard critical sections strictly serialized")
         try expect(!AdvisoryFileLock.isContended(path: clipLock), "Released flock is no longer contended")
 
-        // Cross-app (pid-8765) runs immediately in parallel while same-app (pid-4321) waits its turn!
         let appALease1 = try await AdvisoryFileLock.acquire(
             path: pidLockA, timeout: 10.0, pollInterval: 0.015,
             errorCode: "TARGET_BUSY", errorMessage: "busy"
@@ -1096,9 +852,7 @@ struct OpenCUInputLogicChecks {
         appBLease.release()
         try expect(crossElapsed < 0.03, "Different target PID lock acquires immediately in parallel")
         try await Task.sleep(nanoseconds: 50_000_000)
-        try expect(sameAppWaitingFired, "Contended same-PID turn emits waiting_turn hook")
-        try expect(contendedOnMainThread, "onContended runs strictly on MainActor / main thread")
-        try expect(checkAllowedOnMainThread, "checkAllowed runs strictly on MainActor / main thread")
+        try expect(sameAppWaitingFired && contendedOnMainThread && checkAllowedOnMainThread, "Contended hooks run strictly on MainActor")
         appALease1.release()
         let sameResult = try await sameAppTask.value
         try expect(sameResult == "same-app-done", "Contended same-PID turn completes once holder releases")
@@ -1108,7 +862,6 @@ struct OpenCUInputLogicChecks {
         try expect(WorkerJob.decodeWaitStatus(SIGTRAP) == (128 + SIGTRAP, SIGTRAP), "SIGTRAP crash decodes to 133 with signal 5")
         try expect(WorkerJob.decodeWaitStatus(SIGSEGV) == (128 + SIGSEGV, SIGSEGV), "SIGSEGV crash decodes to 139 with signal 11")
 
-        // Timeout refusal check.
         let heldForever = try await AdvisoryFileLock.acquire(
             path: pidLockA, timeout: 1.0, pollInterval: 0.01,
             errorCode: "TARGET_BUSY", errorMessage: "busy"
@@ -1124,89 +877,7 @@ struct OpenCUInputLogicChecks {
             try expect(error.code == "TARGET_BUSY", "Lock timeout surfaces exact OpenCUError code")
         }
 
-        // 5. Figma-multiplayer presence: 12s persistent hold, 280ms cubic-out glide, 5-dot comet trail,
-        //    1.15s wireframe selection box, staggered per-slot anchors, and OPENCU_CAPTURE_OVERLAY=1.
-        try expect(!AgentConfig.captureOverlayEnabled(environment: [:]), "Capture overlay defaults to false (.none)")
-        try expect(AgentConfig.captureOverlayEnabled(environment: ["OPENCU_CAPTURE_OVERLAY": "1"]), "Capture overlay honors 1")
-        try expect(AgentConfig.captureOverlayEnabled(environment: ["OPENCU_CAPTURE_OVERLAY": "true"]), "Capture overlay honors true")
-        try expect(!AgentConfig.captureOverlayEnabled(environment: ["OPENCU_CAPTURE_OVERLAY": "0"]), "Capture overlay ignores 0")
-
-        var persistent = PresenceState(cursorHoldDuration: 12)
-        persistent.call(target: "4321", now: 10)
-        persistent.pointer(now: 10)
-        persistent.finished(now: 10)
-        try expect(persistent.cursorVisible(at: 21.99), "Persistent cursor remains visible across 12-second hold")
-        try expect(!persistent.cursorVisible(at: 22.01), "Persistent cursor expires cleanly after 12 seconds")
-        persistent.pointer(now: 25)
-        persistent.call(target: "4321", now: 28)
-        try expect(persistent.cursorVisible(at: 28), "Consecutive call to same target never hides cursor")
-
-        let glide = CursorMotion(
-            start: CGPoint(x: 100, y: 120),
-            end: CGPoint(x: 360, y: 240),
-            began: 10,
-            duration: CursorMotion.defaultGlideDuration
-        )
-        try expect(CursorMotion.defaultGlideDuration == 0.28, "Default multiplayer glide is 280ms")
-        try expect(glide.point(at: 10) == CGPoint(x: 100, y: 120), "Glide starts at previous screen point")
-        try expect(glide.point(at: 10.28) == CGPoint(x: 360, y: 240), "Glide settles at target after 280ms")
-        let midTrail = glide.cometTrail(at: 10.16)
-        try expect(midTrail.count == 5, "Flying cursor renders 5-dot comet trail")
-        try expect(midTrail.first!.alpha > midTrail.last!.alpha && midTrail.first!.radius > midTrail.last!.radius,
-                   "Comet trail fades and tapers from head to tail")
-        try expect(glide.cometTrail(at: 10.50).isEmpty, "Comet trail clears once cursor settles")
-
-        let canvasBounds = CGRect(x: 80, y: 60, width: 900, height: 640)
-        let anchors = (0..<6).map { PresenceArtwork.anchorPoint(forSlot: $0, within: canvasBounds) }
-        for (idx, anchor) in anchors.enumerated() {
-            try expect(canvasBounds.insetBy(dx: 16, dy: 16).contains(anchor), "Slot \(idx) anchor inside window")
-            for otherIdx in (idx + 1)..<anchors.count {
-                try expect(hypot(anchor.x - anchors[otherIdx].x, anchor.y - anchors[otherIdx].y) > 24,
-                           "Slot \(idx) and \(otherIdx) anchors are staggered apart")
-            }
-        }
-        let (trailCanvas, _) = PresenceArtwork.cursorCanvasRect(
-            at: glide.point(at: 10.16),
-            trail: midTrail,
-            tag: "Coder",
-            waitingTurn: true,
-            within: canvasBounds
-        )
-        try expect(!trailCanvas.isEmpty && canvasBounds.contains(trailCanvas), "Cursor canvas encloses arrow, tag, and comet trail")
-        try expect(PresenceArtwork.formattedTag("QA", waitingTurn: true) == "⏳ QA", "Waiting turn prefixes hourglass on tag")
-
-        let highlight = CursorMotion.SelectionHighlight(rect: CGRect(x: 200, y: 160, width: 140, height: 36), began: 50)
-        try expect(highlight.opacity(at: 50.5) == 1.0, "Selection box holds full opacity during first ~1s")
-        try expect(highlight.opacity(at: 51.05) > 0 && highlight.opacity(at: 51.05) < 1, "Selection box fades smoothly near 1.15s")
-        try expect(highlight.opacity(at: 51.20) == 0, "Selection box hides after ~1.15s")
-        try expect(highlight.opacity(at: 60.0, waitingTurn: true) == 1.0, "Selection box remains visible while waiting turn")
-
-        // 5b. 16-Color Figma Cluster Palette, 24-Slot Hub, Curved Bézier Flight, Smooth Drag Curve & Swarm Fleet State.
-        let expected16Hex = [
-            "#FF6B9D", "#38BDF8", "#F59E0B", "#34D399", "#A78BFA", "#FB7185", "#2DD4BF", "#FBBF24",
-            "#60A5FA", "#F472B6", "#4ADE80", "#C084FC", "#FB923C", "#22D3EE", "#A3E635", "#E879F9",
-        ]
-        try expect(AgentSlotPalette.count == 16 && AgentSlotPalette.maxSlots == 24, "16-color palette and 24-slot hub capacity")
-        for idx in 0..<24 {
-            let entry = AgentSlotPalette.entry(for: idx)
-            try expect(entry.slot == idx, "Slot \(idx) preserved across 0..<24")
-            try expect(entry.hex == expected16Hex[idx % 16], "Slot \(idx) maps to expected 16-color Figma hex")
-            try expect(entry.defaultName == "Agent \(idx + 1)", "Slot \(idx) default name")
-            let anchor = PresenceArtwork.anchorPoint(forSlot: idx, within: canvasBounds)
-            try expect(canvasBounds.insetBy(dx: 16, dy: 16).contains(anchor), "24-slot anchor \(idx) inside window")
-        }
-
-        let arcStart = CGPoint(x: 100, y: 200)
-        let arcEnd = CGPoint(x: 400, y: 200)
-        let curvedOffset = CursorMotion.deterministicArcOffset(slot: 1, start: arcStart, end: arcEnd, isDrag: false)
-        let dragOffset = CursorMotion.deterministicArcOffset(slot: 1, start: arcStart, end: arcEnd, isDrag: true)
-        try expect(abs(curvedOffset) >= 14 && abs(curvedOffset) <= 68, "Glide/click computes subtle quadratic Bézier lateral arc")
-        try expect(dragOffset == 0, "Drag strictly disables lateral arc so slider drags stay dead-straight")
-        let curvedMotion = CursorMotion(start: arcStart, end: arcEnd, began: 20, duration: 0.28, arcOffset: curvedOffset)
-        try expect(curvedMotion.point(at: 20.0) == arcStart, "Bézier glide starts strictly at start point")
-        try expect(curvedMotion.point(at: 20.28) == arcEnd, "Bézier glide ends strictly at end point")
-        try expect(abs(curvedMotion.point(at: 20.14).y - 200) > 6, "Bézier glide curves laterally off chord mid-flight")
-
+        // Smooth drag curve monotonicity check.
         try expect(abs(InputController.smoothDragProgress(0.0) - 0.0) < 1e-9, "Smooth drag starts at 0")
         try expect(abs(InputController.smoothDragProgress(0.5) - 0.5) < 1e-9, "Smooth drag hits 0.5 at midpoint")
         try expect(abs(InputController.smoothDragProgress(1.0) - 1.0) < 1e-9, "Smooth drag ends at 1.0")
@@ -1217,151 +888,11 @@ struct OpenCUInputLogicChecks {
             prevDragP = curDragP
         }
 
-        try expect(SwarmAgentMode.parse("Ripple") == .ripple && SwarmAgentMode.parse("ORBIT") == .orbit,
-                   "SwarmAgentMode parses case-insensitively")
-        var orbitAgent = SwarmAgentState(
-            agentId: "fleet-1",
-            agentName: "Agent 1",
-            colorHex: "#FF6B9D",
-            rgb: AgentSlotPalette.entry(for: 0).rgb,
-            slot: 0,
-            mode: .orbit,
-            motion: CursorMotion(start: CGPoint(x: 300, y: 240), end: CGPoint(x: 300, y: 240), began: 100),
-            orbitCenter: CGPoint(x: 420, y: 300),
-            orbitRadius: 90,
-            orbitAngularSpeed: 2.5,
-            orbitPhase: 0,
-            orbitBegan: 100,
-            lastUpdatedAt: 100
-        )
-        let orbitP1 = orbitAgent.point(at: 100.4)
-        let orbitP2 = orbitAgent.point(at: 100.9)
-        try expect(hypot(orbitP1.x - orbitP2.x, orbitP1.y - orbitP2.y) > 30, "Orbit mode animates smoothly around ring")
-        try expect(orbitAgent.trail(at: 100.9).count >= 3, "Orbit mode produces smooth multi-dot comet wake")
-        orbitAgent.mode = .click
-        orbitAgent.pendingClickAt = 101.2
-        orbitAgent.advanceEffects(at: 101.25)
-        try expect(orbitAgent.pressBegan == 101.2 && orbitAgent.pendingClickAt == nil, "Arrival triggers click ripple")
-        orbitAgent.dismissBegan = 102.0
-        try expect(orbitAgent.opacity(at: 102.1) > 0 && orbitAgent.opacity(at: 102.3) == 0, "Dismiss mode fades cleanly")
-        try expect(PresenceState.inputMethods.contains("swarm_dispatch") && PresenceState.inputMethods.contains("cluster_cursors"),
-                   "swarm_dispatch and cluster_cursors gated by Stop policy")
-
-        // 5c. Virtual-Display (`AgentDisplay`) Overlay Sharing Escalation & Foreground Space-Switch Silence.
-        let mainDisplay = OverlayDisplayPolicy.DisplayRect(id: 1, frame: CGRect(x: 0, y: 0, width: 1728, height: 1117), isMain: true)
-        let agentVirtualDisplay = OverlayDisplayPolicy.DisplayRect(id: 77, frame: CGRect(x: 1728, y: 1117, width: 1728, height: 1085), isMain: false)
-        let displays = [mainDisplay, agentVirtualDisplay]
-
-        let mainWindowRect = CGRect(x: 120, y: 80, width: 900, height: 620)
-        let virtualWindowRect = CGRect(x: 1900, y: 1220, width: 900, height: 620)
-        let partialVirtualRect = CGRect(x: 1600, y: 1150, width: 800, height: 500)
-
-        let mainDefaultPolicy = OverlayDisplayPolicy.resolve(for: mainWindowRect, displays: displays, captureOverlayEnabled: false)
-        try expect(
-            mainDefaultPolicy.displayID == 1 && !mainDefaultPolicy.nonMainDisplay && !mainDefaultPolicy.sharingReadOnly,
-            "Main display keeps sharingType=.none by default so single-window screenshots stay clean"
-        )
-        let mainCapturePolicy = OverlayDisplayPolicy.resolve(for: mainWindowRect, displays: displays, captureOverlayEnabled: true)
-        try expect(
-            mainCapturePolicy.displayID == 1 && !mainCapturePolicy.nonMainDisplay && mainCapturePolicy.sharingReadOnly,
-            "OPENCU_CAPTURE_OVERLAY=1 enables sharingType=.readOnly on main display"
-        )
-        let virtualPolicy = OverlayDisplayPolicy.resolve(for: virtualWindowRect, displays: displays, captureOverlayEnabled: false)
-        try expect(
-            virtualPolicy.displayID == 77 && virtualPolicy.nonMainDisplay && virtualPolicy.sharingReadOnly,
-            "Non-main virtual display (AgentDisplay) automatically enables sharingType=.readOnly without OPENCU_CAPTURE_OVERLAY"
-        )
-        let intersectionPolicy = OverlayDisplayPolicy.resolve(for: partialVirtualRect, displays: displays, captureOverlayEnabled: false)
-        try expect(
-            intersectionPolicy.displayID == 77 && intersectionPolicy.nonMainDisplay && intersectionPolicy.sharingReadOnly,
-            "Partially overhanging window matches largest-intersection virtual display"
-        )
-
-        func makeWindowRecord(id: UInt32, pid: Int32, rect: CGRect, onscreen: Bool?, alpha: Double = 1.0) -> [String: Any] {
-            var dict: [String: Any] = [
-                kCGWindowNumber as String: NSNumber(value: id),
-                kCGWindowOwnerPID as String: NSNumber(value: pid),
-                kCGWindowAlpha as String: NSNumber(value: alpha),
-                kCGWindowBounds as String: rect.dictionaryRepresentation as NSDictionary,
-            ]
-            if let onscreen {
-                dict[kCGWindowIsOnscreen as String] = onscreen
-            }
-            return dict
-        }
-
-        let activeSpaceRecords = [makeWindowRecord(id: 501, pid: 4321, rect: mainWindowRect, onscreen: true)]
-        let resolvedActiveBounds = OverlayDisplayPolicy.liveOnscreenBounds(
-            from: activeSpaceRecords,
-            windowID: 501,
-            ownerPID: 4321,
-            expectedSize: mainWindowRect.size
-        )
-        try expect(resolvedActiveBounds == mainWindowRect, "Active-Space window resolves live Quartz bounds")
-        try expect(
-            OverlayDisplayPolicy.shouldShowOverlays(connected: true, stopped: false, liveBounds: resolvedActiveBounds),
-            "Overlays render when connected, unstopped, and target window is on active Space"
-        )
-
-        let inactiveSpaceFalseRecords = [makeWindowRecord(id: 501, pid: 4321, rect: mainWindowRect, onscreen: false)]
-        let inactiveSpaceOmittedRecords = [makeWindowRecord(id: 501, pid: 4321, rect: mainWindowRect, onscreen: nil)]
-        let resolvedInactiveFalse = OverlayDisplayPolicy.liveOnscreenBounds(
-            from: inactiveSpaceFalseRecords,
-            windowID: 501,
-            ownerPID: 4321,
-            expectedSize: mainWindowRect.size
-        )
-        let resolvedInactiveOmitted = OverlayDisplayPolicy.liveOnscreenBounds(
-            from: inactiveSpaceOmittedRecords,
-            windowID: 501,
-            ownerPID: 4321,
-            expectedSize: mainWindowRect.size
-        )
-        try expect(
-            resolvedInactiveFalse == nil && resolvedInactiveOmitted == nil,
-            "Inactive-Space window (kCGWindowIsOnscreen != true) resolves nil bounds immediately"
-        )
-        try expect(
-            !OverlayDisplayPolicy.shouldShowOverlays(connected: true, stopped: false, liveBounds: resolvedInactiveFalse),
-            "All overlays suppress immediately when person switches to another Desktop Space"
-        )
-
-        let hiddenAlphaRecords = [makeWindowRecord(id: 501, pid: 4321, rect: mainWindowRect, onscreen: true, alpha: 0.0)]
-        try expect(
-            OverlayDisplayPolicy.liveOnscreenBounds(
-                from: hiddenAlphaRecords,
-                windowID: 501,
-                ownerPID: 4321,
-                expectedSize: mainWindowRect.size
-            ) == nil,
-            "Zero-alpha hidden window suppresses overlays"
-        )
-
-        let virtualOnscreenRecords = [
-            makeWindowRecord(id: 501, pid: 4321, rect: mainWindowRect, onscreen: false),
-            makeWindowRecord(id: 777, pid: 8888, rect: virtualWindowRect, onscreen: true),
-        ]
-        let resolvedVirtualBounds = OverlayDisplayPolicy.liveOnscreenBounds(
-            from: virtualOnscreenRecords,
-            windowID: 777,
-            ownerPID: 8888,
-            expectedSize: virtualWindowRect.size
-        )
-        try expect(
-            resolvedVirtualBounds == virtualWindowRect
-                && OverlayDisplayPolicy.shouldShowOverlays(connected: true, stopped: false, liveBounds: resolvedVirtualBounds),
-            "Background AgentDisplay window stays visible on virtual screen even while main-display Space 1 is inactive"
-        )
-
-        // 6. Real 4-concurrent-worker `launchd` startup test:
-        //    Spawn 4 `opencu-engine serve` processes simultaneously and verify zero ENGINE_EXITED / launchd race!
+        // 3. Real 4-concurrent-worker `launchd` startup test.
         let repoRoot = URL(fileURLWithPath: CommandLine.arguments[1]).deletingLastPathComponent().deletingLastPathComponent()
         let builtEngine = repoRoot.appendingPathComponent(".build/OpenCU.app/Contents/MacOS/opencu-engine")
         if FileManager.default.isExecutableFile(atPath: builtEngine.path) {
             let launchHub = shortRoot.appendingPathComponent("parallel-hub").path
-            let launchSock = shortRoot.appendingPathComponent("parallel.sock").path
-            let names = ["Coder", "Designer", "Reviewer", "QA"]
-            let colors = ["#FF6B9D", "#38BDF8", "#F59E0B", "#34D399"]
             struct WorkerResult: Sendable {
                 let index: Int
                 let status: Int32
@@ -1370,18 +901,12 @@ struct OpenCUInputLogicChecks {
             }
             let results = await withTaskGroup(of: WorkerResult.self) { group -> [WorkerResult] in
                 for index in 0..<4 {
-                    let agentName = names[index]
-                    let agentColor = colors[index]
                     group.addTask {
                         let proc = Process()
                         proc.executableURL = builtEngine
                         proc.arguments = ["serve"]
                         var env = ProcessInfo.processInfo.environment
                         env["OPENCU_HUB_DIR"] = launchHub
-                        env["OPENCU_EVENT_SOCK"] = launchSock
-                        env["OPENCU_AGENT_NAME"] = agentName
-                        env["OPENCU_AGENT_COLOR"] = agentColor
-                        env["OPENCU_CAPTURE_OVERLAY"] = "1"
                         proc.environment = env
                         let stdinPipe = Pipe(), stdoutPipe = Pipe(), stderrPipe = Pipe()
                         proc.standardInput = stdinPipe
@@ -1425,6 +950,242 @@ struct OpenCUInputLogicChecks {
             try expect(workerPIDs.count == 4, "4 concurrent workers received 4 distinct launchd worker PIDs without race")
         }
 
-        print("\(checked) multi-agent slot/color registry, non-overlapping badge, SOCK_DGRAM privacy-safe event stream, and flock concurrency checks passed")
+        // 4. Async OpaqueFocusStealLatch.guardOpaqueTarget verification (zero GUI/OS side effects).
+        do {
+            var currentFront: pid_t = 7001
+            var restored: [pid_t] = []
+            var localTrips = 0
+            var globalTrips = 0
+            let latch = OpaqueFocusStealLatch(
+                observeWorkspace: false,
+                frontmostProvider: { (currentFront, currentFront == 7001 ? "com.example.front" : "com.example.opaque") },
+                humanInputAgeProvider: { 10.0 },
+                nowProvider: { 50.0 },
+                restoreFrontmostApp: { pid in restored.append(pid); currentFront = pid; return true }
+            )
+            latch.onTrip = { globalTrips += 1 }
+
+            var ranSafe = 0
+            let val = try await latch.guardOpaqueTarget(
+                targetPID: 7002, isOpaque: true, isFrontmost: false, settleNanoseconds: 5_000_000,
+                onTrip: { localTrips += 1 }
+            ) {
+                ranSafe += 1
+                return "ok"
+            }
+            try expect(val == "ok" && ranSafe == 1 && !latch.isLatched(pid: 7002) && restored.isEmpty && localTrips == 0,
+                       "Safe opaque background action succeeds without latching or restoring")
+
+            var ranSteal = 0
+            do {
+                _ = try await latch.guardOpaqueTarget(
+                    targetPID: 7003, isOpaque: true, isFrontmost: false, settleNanoseconds: 5_000_000,
+                    onTrip: { localTrips += 1 }
+                ) {
+                    ranSteal += 1
+                    currentFront = 7003
+                    latch.handleActivation(pid: 7003, bundleID: "com.example.opaque")
+                    return "should-not-succeed"
+                }
+                throw OpenCUError("TEST_FAILED", "Expected OPAQUE_FOCUS_STOLE on stealing target")
+            } catch let err as OpenCUError {
+                try expect(err.code == "OPAQUE_FOCUS_STOLE", "Stealing target throws OPAQUE_FOCUS_STOLE")
+            }
+            try expect(ranSteal == 1 && latch.isLatched(pid: 7003) && restored == [7001] && currentFront == 7001
+                       && latch.restoredCount == 1 && localTrips >= 1 && globalTrips >= 1,
+                       "Stealing target trips latch once and restores prior frontmost app")
+
+            var ranAfterLatch = 0
+            do {
+                _ = try await latch.guardOpaqueTarget(
+                    targetPID: 7003, isOpaque: true, isFrontmost: false, settleNanoseconds: 5_000_000,
+                    onTrip: { localTrips += 1 }
+                ) {
+                    ranAfterLatch += 1
+                    return "blocked"
+                }
+                throw OpenCUError("TEST_FAILED", "Expected second action to be blocked by session latch")
+            } catch let err as OpenCUError {
+                try expect(err.code == "OPAQUE_FOCUS_STOLE", "Latched PID blocks second call with OPAQUE_FOCUS_STOLE")
+            }
+            try expect(ranAfterLatch == 0, "Latched PID never executes operation closure on subsequent calls")
+        }
+
+        print("\(checked) multi-agent flock concurrency, OpaqueFocusStealLatch, and launchd worker checks passed")
+    }
+
+    @MainActor static func checkFastPathAndAdaptiveScreenshots() async throws {
+        var checked = 0
+        func expect(_ condition: @autoclosure () -> Bool, _ message: String) throws {
+            guard condition() else { throw OpenCUError("TEST_FAILED", message) }
+            checked += 1
+        }
+        func fails(_ code: String, _ body: () throws -> Void) throws {
+            do { try body(); try expect(false, "Expected \(code)") }
+            catch let error as OpenCUError { try expect(error.code == code, "\(error.code) != \(code)") }
+        }
+
+        // 1. AXWebArea polling: early exit vs timeout vs BFS pruning.
+        var clock: TimeInterval = 100.0
+        var sleeps = 0
+        let immediate = try await WebAccessibilityPoll.waitForWebArea(
+            timeout: 1.0, interval: 0.025,
+            now: { clock },
+            sleep: { _ in sleeps += 1; throw OpenCUError("TEST_FAILED", "Must not sleep on immediate AXWebArea") },
+            probe: { true }
+        )
+        try expect(immediate.ready && immediate.checks == 1 && immediate.elapsedMs == 0 && sleeps == 0,
+                   "Immediate AXWebArea exits with 0 ms sleep")
+
+        clock = 0
+        var attempts = 0
+        var sleepIntervals: [TimeInterval] = []
+        let early = try await WebAccessibilityPoll.waitForWebArea(
+            timeout: 1.0, interval: 0.025,
+            now: { clock },
+            sleep: { dt in sleepIntervals.append(dt); clock += dt },
+            probe: { attempts += 1; return attempts == 3 }
+        )
+        try expect(early.ready && early.checks == 3 && abs(early.elapsedMs - 50) < 0.01 && sleepIntervals == [0.025, 0.025],
+                   "AXWebArea early-exits at 50 ms on check 3 instead of sleeping 700 ms")
+
+        clock = 0
+        var timeoutChecks = 0
+        let timedOut = try await WebAccessibilityPoll.waitForWebArea(
+            timeout: 1.0, interval: 0.025,
+            now: { clock },
+            sleep: { dt in clock += dt },
+            probe: { timeoutChecks += 1; return false }
+        )
+        try expect(!timedOut.ready && timedOut.checks == timeoutChecks && timedOut.checks == 41 && abs(timedOut.elapsedMs - 1000) < 0.01,
+                   "Missing AXWebArea exits cleanly at 1000 ms timeout")
+
+        let roles: [Int: String] = [
+            1: "AXWindow", 2: "AXToolbar", 3: "AXGroup", 4: "AXButton",
+            5: "AXScrollArea", 6: "AXWebArea", 7: "AXWebArea",
+        ]
+        let treeEdges: [Int: [Int]] = [1: [2, 3], 2: [4], 3: [5], 4: [7], 5: [6]]
+        var visitedRoles: [Int] = []
+        let foundWeb = WebAccessibilityPoll.hasWebArea(
+            root: 1,
+            role: { id in visitedRoles.append(id); return roles[id] },
+            children: { id, limit in Array((treeEdges[id] ?? []).prefix(limit)) }
+        )
+        try expect(foundWeb && !visitedRoles.contains(4) && !visitedRoles.contains(7),
+                   "BFS finds AXWebArea while pruning AXToolbar/leaf subtrees")
+        let noWebTree: [Int: [Int]] = [1: [2], 2: [4], 4: [7]]
+        let prunedOnly = WebAccessibilityPoll.hasWebArea(
+            root: 1,
+            role: { roles[$0] },
+            children: { id, limit in Array((noWebTree[id] ?? []).prefix(limit)) }
+        )
+        try expect(!prunedOnly, "Counterexample: AXToolbar leaf children are not descended")
+
+        // 2. ScreenshotGeometry & 0 px coordinate drift across 2x PNG, 1x JPEG, <=1280px JPEG, and ROI crops.
+        let retinaBounds = CGRect(x: -800, y: -300, width: 1107, height: 806)
+        let plan2xPng = try ScreenshotGeometry.plan(bounds: retinaBounds, scale: 2.0, options: CaptureOptions(lossless: true))
+        try expect(plan2xPng.outputWidth == 2214 && plan2xPng.outputHeight == 1612 && plan2xPng.cropRect == nil && plan2xPng.screenshotBounds == retinaBounds,
+                   "lossless: true preserves full 2x Retina 2214x1612 resolution")
+
+        let plan1xJpeg = try ScreenshotGeometry.plan(bounds: retinaBounds, scale: 2.0, options: CaptureOptions(lossless: false))
+        try expect(plan1xJpeg.outputWidth == 1107 && plan1xJpeg.outputHeight == 806 && plan1xJpeg.cropRect == nil && plan1xJpeg.screenshotBounds == retinaBounds,
+                   "Default capture uses 1x logical resolution when long edge <= 1280")
+
+        let largeBounds = CGRect(x: 120, y: 40, width: 1728, height: 1080)
+        let planCapped = try ScreenshotGeometry.plan(bounds: largeBounds, scale: 2.0, options: CaptureOptions(lossless: false))
+        try expect(planCapped.outputWidth == 1280 && planCapped.outputHeight == 800 && planCapped.screenshotBounds == largeBounds,
+                   "Windows wider than 1280 pt cap long edge to 1280 px while preserving aspect ratio")
+
+        let tallBounds = CGRect(x: 0, y: 0, width: 700, height: 1600)
+        let planTall = try ScreenshotGeometry.plan(bounds: tallBounds, scale: 2.0, options: CaptureOptions(lossless: false))
+        try expect(planTall.outputWidth == 560 && planTall.outputHeight == 1280, "Portrait windows cap height to 1280 px")
+
+        func verifyZeroDrift(bounds: CGRect, target: CGPoint, plan: ScreenshotGeometry.CapturePlan, label: String) throws {
+            let px = (target.x - plan.screenshotBounds.minX) * CGFloat(plan.outputWidth) / plan.screenshotBounds.width
+            let py = (target.y - plan.screenshotBounds.minY) * CGFloat(plan.outputHeight) / plan.screenshotBounds.height
+            try expect(px >= 0 && px < CGFloat(plan.outputWidth) && py >= 0 && py < CGFloat(plan.outputHeight),
+                       "\(label): target lies inside planned image")
+            let mapped = ScreenGeometry.screenPoint(
+                pixel: CGPoint(x: px, y: py),
+                pixels: CGSize(width: plan.outputWidth, height: plan.outputHeight),
+                bounds: plan.screenshotBounds
+            )
+            let drift = hypot(mapped.x - target.x, mapped.y - target.y)
+            try expect(drift < 1e-9, "\(label): coordinate drift \(drift) pt exceeds 0")
+        }
+
+        let targetRetina = CGPoint(x: retinaBounds.minX + 412.5, y: retinaBounds.minY + 318.25)
+        try verifyZeroDrift(bounds: retinaBounds, target: targetRetina, plan: plan2xPng, label: "2x PNG")
+        try verifyZeroDrift(bounds: retinaBounds, target: targetRetina, plan: plan1xJpeg, label: "1x JPEG")
+
+        let normRegion = ScreenshotRegion(x: 0.1, y: 0.1, width: 0.5, height: 0.5)
+        let planNormJpeg = try ScreenshotGeometry.plan(bounds: retinaBounds, scale: 2.0, options: CaptureOptions(lossless: false, region: normRegion))
+        let planNormPng = try ScreenshotGeometry.plan(bounds: retinaBounds, scale: 2.0, options: CaptureOptions(lossless: true, region: normRegion))
+        try expect(planNormJpeg.outputWidth <= 1280 && planNormJpeg.outputHeight <= 1280 && planNormJpeg.cropRect != nil,
+                   "Normalized ROI crops cleanly at 1x")
+        try expect(planNormPng.outputWidth == 1107 && planNormPng.outputHeight == 806 && planNormPng.cropRect != nil,
+                   "Normalized lossless ROI crops at full 2x Retina")
+        try verifyZeroDrift(bounds: retinaBounds, target: targetRetina, plan: planNormJpeg, label: "Normalized ROI 1x JPEG")
+        try verifyZeroDrift(bounds: retinaBounds, target: targetRetina, plan: planNormPng, label: "Normalized ROI 2x PNG")
+
+        let pxRegion = ScreenshotRegion(x: 200, y: 150, width: 400, height: 300)
+        let planPxJpeg = try ScreenshotGeometry.plan(bounds: retinaBounds, scale: 2.0, options: CaptureOptions(lossless: false, region: pxRegion))
+        try expect(planPxJpeg.outputWidth == 400 && planPxJpeg.outputHeight == 300, "Pixel ROI preserves 1x dimensions")
+        try verifyZeroDrift(bounds: retinaBounds, target: targetRetina, plan: planPxJpeg, label: "Pixel ROI 1x JPEG")
+
+        let targetLarge = CGPoint(x: largeBounds.minX + 900, y: largeBounds.minY + 520)
+        try verifyZeroDrift(bounds: largeBounds, target: targetLarge, plan: planCapped, label: "Capped <=1280px JPEG")
+        let hugeBounds = CGRect(x: 0, y: 0, width: 3000, height: 2000)
+        let hugeRegion = ScreenshotRegion(x: 0.0, y: 0.0, width: 0.8, height: 0.8)
+        let planHugeRoi = try ScreenshotGeometry.plan(bounds: hugeBounds, scale: 2.0, options: CaptureOptions(lossless: false, region: hugeRegion))
+        try expect(max(planHugeRoi.outputWidth, planHugeRoi.outputHeight) <= 1280, "Large ROI long edge stays <= 1280 px")
+        try verifyZeroDrift(bounds: hugeBounds, target: CGPoint(x: 1234, y: 789), plan: planHugeRoi, label: "Huge ROI <=1280px JPEG")
+
+        for badArgs: Arguments in [
+            ["lossless": "yes"],
+            ["lossless": 1],
+            ["region": "0,0,10,10"],
+            ["region": ["x": -1, "y": 0, "width": 10, "height": 10]],
+            ["region": ["x": 0, "y": 0, "width": 0, "height": 10]],
+            ["region": ["x": 0, "y": 0, "width": 10, "height": 10, "extra": 1]],
+        ] {
+            try fails("INVALID_ARGUMENT") { _ = try CaptureOptions.parse(badArgs) }
+        }
+        for badRegion in [
+            ScreenshotRegion(x: 0.6, y: 0.1, width: 0.5, height: 0.5),
+            ScreenshotRegion(x: 900, y: 0, width: 300, height: 100),
+        ] {
+            try fails("INVALID_ARGUMENT") {
+                _ = try ScreenshotGeometry.plan(bounds: retinaBounds, scale: 2.0, options: CaptureOptions(region: badRegion))
+            }
+        }
+
+        // 3. Offscreen CGContext crop orientation & ImageIO PNG/JPEG encode check.
+        let cs = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+        let ctx = CGContext(data: nil, width: 200, height: 100, bitsPerComponent: 8, bytesPerRow: 0, space: cs, bitmapInfo: bitmapInfo)!
+        ctx.setFillColor(red: 1, green: 0, blue: 0, alpha: 1); ctx.fill(CGRect(x: 0, y: 50, width: 100, height: 50))
+        ctx.setFillColor(red: 0, green: 1, blue: 0, alpha: 1); ctx.fill(CGRect(x: 100, y: 50, width: 100, height: 50))
+        ctx.setFillColor(red: 0, green: 0, blue: 1, alpha: 1); ctx.fill(CGRect(x: 0, y: 0, width: 100, height: 50))
+        ctx.setFillColor(red: 1, green: 1, blue: 0, alpha: 1); ctx.fill(CGRect(x: 100, y: 0, width: 100, height: 50))
+        let quadImg = ctx.makeImage()!
+        let brPlan = try ScreenshotGeometry.plan(bounds: CGRect(x: 0, y: 0, width: 200, height: 100), scale: 1.0,
+                                                 options: CaptureOptions(lossless: false, region: ScreenshotRegion(x: 0.5, y: 0.5, width: 0.5, height: 0.5)))
+        let brCropped = try ScreenshotEncoder.cropIfNeeded(quadImg, plan: brPlan)
+        var pxRGBA = [UInt8](repeating: 0, count: 4)
+        let probeCtx = CGContext(data: &pxRGBA, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4, space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        probeCtx.draw(brCropped, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+        try expect(pxRGBA[0] > 240 && pxRGBA[1] > 240 && pxRGBA[2] < 15,
+                   "Bottom-right normalized ROI (0.5, 0.5) crops top-left-origin yellow quadrant (got \(pxRGBA))")
+        let jpegOut = try ScreenshotEncoder.encode(brCropped, lossless: false)
+        try expect(jpegOut.mimeType == "image/jpeg" && jpegOut.width == 100 && jpegOut.height == 50
+                   && jpegOut.data.prefix(2) == Data([0xFF, 0xD8]) && jpegOut.data.suffix(2) == Data([0xFF, 0xD9]),
+                   "Default encoder emits valid JPEG framing")
+        let pngOut = try ScreenshotEncoder.encode(brCropped, lossless: true)
+        try expect(pngOut.mimeType == "image/png" && pngOut.width == 100 && pngOut.height == 50
+                   && pngOut.data.prefix(8) == Data([137, 80, 78, 71, 13, 10, 26, 10]),
+                   "lossless: true encoder emits valid PNG framing")
+
+        print("\(checked) AXWebArea polling, adaptive 1x/<=1280px/ROI zero-drift geometry, and offscreen JPEG/PNG encoding checks passed")
     }
 }

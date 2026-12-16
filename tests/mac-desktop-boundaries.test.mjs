@@ -62,3 +62,15 @@ test('same-process inheritance does not depend on the parent window being visibl
   assert.match(processAdmission, /target.app.application == app.application/);
   assert.match(processAdmission, /agentFrame.contains\(frame\)/);
 });
+
+test('opaque background opt-in is fail-closed outside agent_desktop and armed with BackgroundFocus + focus-steal latch', async () => {
+  const main = await source('Main'), observer = await source('MacObserver'), input = await source('InputController');
+  assert.match(main, /agentDesktopAdmitted:\s*ownsDesktop && admitted/);
+  assert.match(main, /opaqueFocusLatched:\s*input\.isOpaqueFocusLatched\(pid: app\.pid\)/);
+  assert.match(observer, /OPAQUE_FOCUS_STOLE/);
+  assert.match(observer, /BACKGROUND_INPUT_UNSUPPORTED/);
+  assert.match(input, /backgroundFocus\?\.isSynthetic != true/);
+  assert.match(input, /primeOpaqueKeyWindow/);
+  assert.match(input, /opaqueFocusLatch\.checkActiveTrip/);
+  assert.match(input, /opaqueFocusLatch\.guardOpaqueAction/);
+});

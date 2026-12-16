@@ -9,6 +9,26 @@ import { CoordinateState } from './coordinate-state.mjs';
 const personStops = new Set(['STOPPED_BY_PERSON', 'USER_STOPPED']);
 const inputs = new Set(['click', 'drag', 'paste', 'press_key', 'type_text', 'scroll', 'set_value', 'select_text', 'perform_secondary_action']);
 
+const waitPredicateKeys = ['textAppears', 'textGone', 'elementEnabled', 'elementGone', 'newDialog', 'regionChanged', 'regionSettled'];
+
+function hasActiveWaitPredicate(spec) {
+  if (!spec || typeof spec !== 'object') return false;
+  if (Array.isArray(spec.anyOf) && spec.anyOf.length > 0) return true;
+  return waitPredicateKeys.some(key => {
+    const value = spec[key];
+    if (value === undefined || value === null || value === false) return false;
+    if (Array.isArray(value)) return value.length > 0;
+    return true;
+  });
+}
+
+function matchesWaitForText(state, scope, waitForText) {
+  if (!waitForText) return true;
+  const scopeGone = scope !== undefined && state.scopeRoot?.startsWith('gone:');
+  return !scopeGone && typeof state.text === 'string'
+    && state.text.split('\n').some(line => /^\s*\[\d+\] /.test(line) && line.includes(waitForText));
+}
+
 export const AGENT_ENV_KEYS = Object.freeze([
   'OPENCU_AGENT_ID',
   'OPENCU_AGENT_NAME',
@@ -120,10 +140,11 @@ export class OpenCURuntime {
   #desktopLocked = false;
   #env;
   #agentOverrides;
+  #postActionPauseMs;
 
   constructor({ root, enginePath, requestTimeoutMs = 90_000, platform = process.platform,
     spawnEngine, allowRestart = true, onPersonStop, agentDesktop = false, onDesktopEvent,
-    env, agentId, agentName, agentColor, hubDir, eventSock } = {}) {
+    env, agentId, agentName, agentColor, hubDir, eventSock, postActionPauseMs } = {}) {
     this.#requestTimeoutMs = requestTimeoutMs;
     this.#platform = platform;
     this.enginePath = enginePath ?? defaultEnginePath(root);
@@ -134,6 +155,20 @@ export class OpenCURuntime {
     this.#onDesktopEvent = onDesktopEvent;
     this.#env = env;
     this.#agentOverrides = { agentId, agentName, agentColor, hubDir, eventSock };
+    const rawPause = postActionPauseMs ?? (env ?? process.env).OPENCU_POST_ACTION_PAUSE_MS;
+    if (rawPause !== undefined && rawPause !== '') {
+      const parsed = Number(rawPause);
+      if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 1000) this.#postActionPauseMs = parsed;
+    }
+  }
+
+  #resolvePostActionPauseMs(lastAction, lastResult, options) {
+    if (this.#postActionPauseMs !== undefined) return this.#postActionPauseMs;
+    if (this.#platform !== 'darwin') return 100;
+    if (options.waitForText) return 0;
+    if (lastResult?.synchronous === true) return 0;
+    if (['set_value', 'select_text', 'perform_secondary_action'].includes(lastAction)) return 0;
+    return 15;
   }
 
   async #start() {
@@ -236,10 +271,13 @@ export class OpenCURuntime {
         this.#pending.clear();
       }, this.#requestTimeoutMs);
       let cancel;
-      if (signal && this.#agentDesktop && !control) {
+      const supportsOutOfBandCancel = this.#agentDesktop
+        || (this.#platform === 'darwin' && (method === 'wait_for_change' || method === 'run_actions'));
+      if (signal && supportsOutOfBandCancel && !control) {
+        const cancelMethod = this.#agentDesktop ? 'agent_desktop_cancel' : 'cancel_request';
         cancel = () => {
           // Cancellation identifies the original request; late cancellation cannot affect the next one.
-          this.#child?.stdin.write(JSON.stringify({ id: `cancel-${id}`, method: 'agent_desktop_cancel', params: { requestID: String(id) } }) + '\n');
+          this.#child?.stdin.write(JSON.stringify({ id: `cancel-${id}`, method: cancelMethod, params: { requestID: String(id) } }) + '\n');
         };
         signal.addEventListener('abort', cancel, { once: true });
         if (signal.aborted) cancel();
@@ -251,13 +289,17 @@ export class OpenCURuntime {
   }
 
   async #observe(method, args, signal, explicit = false) {
-    const { app, includeScreenshot = false, waitForText, waitTimeoutMs = 5000, scope } = args;
+    const { app, includeScreenshot = false, lossless, region, waitForText, waitTimeoutMs = 5000, scope } = args;
+    const captureOptions = {
+      ...(lossless !== undefined ? { lossless } : {}),
+      ...(region !== undefined ? { region } : {}),
+    };
     const scopeOptions = scope === undefined ? {} : { scope, scopeRequest: String(++this.#scopeRequest) };
     const deadline = Date.now() + waitTimeoutMs;
     let result;
     let retries = 0;
     for (;;) {
-      try { result = await this.#request(method, { app, includeScreenshot, ...scopeOptions,
+      try { result = await this.#request(method, { app, includeScreenshot, ...captureOptions, ...scopeOptions,
         ...(this.#agentDesktop ? { desktopExplicitObservation: explicit } : {}) }, signal); }
       catch (error) {
         explicit = false;
@@ -268,8 +310,7 @@ export class OpenCURuntime {
       }
       explicit = false;
       this.#needsObservation = false;
-      const scopeGone = scope !== undefined && result.scopeRoot?.startsWith('gone:');
-      if (!waitForText || !scopeGone && result.text.split('\n').some(line => /^\s*\[\d+\] /.test(line) && line.includes(waitForText))) return result;
+      if (matchesWaitForText(result, scope, waitForText)) return result;
       if (Date.now() >= deadline) {
         const error = new Error('The expected text did not appear. Inspect the returned state before continuing. No additional input was sent.');
         error.code = 'WAIT_TIMEOUT'; error.lastState = result; throw error;
@@ -299,28 +340,76 @@ export class OpenCURuntime {
       if (method === 'list_apps') {
         return { content: [{ type: 'text', text: JSON.stringify(await this.#request(method, {}, signal)) }] };
       }
-      if (!inputs.has(method) && !['get_app_state', 'activate_app', 'run_actions'].includes(method)) throw new Error('Unknown OpenCU tool');
+      if (!inputs.has(method) && !['get_app_state', 'activate_app', 'run_actions', 'wait_for_change'].includes(method)) throw new Error('Unknown OpenCU tool');
       // Preserve the person's stop even when local coordinate validation would
       // otherwise mask it. Text reads keep the same connection and remain usable.
-      if (this.#personStop && (inputs.has(method) || ['activate_app', 'run_actions'].includes(method)
+      if (this.#personStop && (inputs.has(method) || ['activate_app', 'run_actions', 'wait_for_change'].includes(method)
           || this.#personStop.code === 'STOPPED_BY_PERSON' && method === 'get_app_state' && args.includeScreenshot)) {
         throw Object.assign(new Error(this.#personStop.message), { code: this.#personStop.code });
       }
-      if (this.#agentDesktop && (inputs.has(method) || method === 'run_actions')) {
+      if (this.#agentDesktop && (inputs.has(method) || method === 'run_actions' || method === 'wait_for_change')) {
         if (this.#desktopLocked) throw Object.assign(new Error('macOS is locked. Unlock and read fresh state.'), { code: 'SCREEN_LOCKED' });
       }
-      if (this.#needsObservation && (inputs.has(method) || ['activate_app', 'run_actions'].includes(method))) {
+      if (this.#needsObservation && (inputs.has(method) || ['activate_app', 'run_actions', 'wait_for_change'].includes(method))) {
         throw Object.assign(new Error(this.#agentDesktop ? 'The agent desktop changed. Read fresh app state before input; no operation was retried.' : 'The engine timed out and must restart. Read fresh app state before input; no operation was retried.'), { code: 'OBSERVATION_REQUIRED' });
       }
       if (args.scope !== undefined) {
         if (this.#platform !== 'win32' && this.#platform !== 'darwin') throw Object.assign(new Error('scope is not supported on Linux yet.'), { code: 'INVALID_ARGUMENT' });
         if (!Number.isSafeInteger(args.scope) || args.scope < 1) throw Object.assign(new Error('scope must be a positive integer.'), { code: 'INVALID_ARGUMENT' });
       }
+      if (method === 'wait_for_change') {
+        if (this.#platform !== 'darwin') {
+          throw Object.assign(new Error('wait_for_change is currently supported on macOS only.'), { code: 'UNSUPPORTED_PLATFORM' });
+        }
+        if (!hasActiveWaitPredicate(args)) {
+          throw Object.assign(new Error('wait_for_change requires at least one predicate (anyOf, textAppears, textGone, elementEnabled, elementGone, newDialog, regionChanged, or regionSettled).'), { code: 'INVALID_ARGUMENT' });
+        }
+        if (args.timeoutMs !== undefined && (!Number.isInteger(args.timeoutMs) || args.timeoutMs < 0 || args.timeoutMs > 30000)) {
+          throw Object.assign(new Error('wait_for_change timeoutMs must be an integer between 0 and 30000.'), { code: 'INVALID_ARGUMENT' });
+        }
+        this.#coordinates.before(method, args);
+        const { scope, disableDiff, ...waitParams } = args;
+        const scopeOptions = scope === undefined ? {} : { scope, scopeRequest: String(++this.#scopeRequest) };
+        const result = await this.#request('wait_for_change', {
+          ...waitParams,
+          includeScreenshot: args.includeScreenshot ?? false,
+          ...scopeOptions,
+        }, signal);
+        this.#needsObservation = false;
+        const waitMeta = {
+          matched: Boolean(result.matched),
+          reason: result.reason ?? 'unknown',
+          elapsedMs: result.elapsedMs ?? 0,
+          deltaSummary: result.deltaSummary ?? '',
+          ...(result.latchedDetail ? { latchedDetail: result.latchedDetail } : {}),
+          ...(result.wakeCount !== undefined ? { wakeCount: result.wakeCount } : {}),
+          ...(result.coalescedNoiseCount !== undefined ? { coalescedNoiseCount: result.coalescedNoiseCount } : {}),
+          ...(result.probeCount !== undefined ? { probeCount: result.probeCount } : {}),
+        };
+        const summaryHeader = JSON.stringify({
+          matched: waitMeta.matched,
+          reason: waitMeta.reason,
+          elapsedMs: waitMeta.elapsedMs,
+          deltaSummary: waitMeta.deltaSummary,
+          ...(waitMeta.latchedDetail ? { latchedDetail: waitMeta.latchedDetail } : {}),
+        });
+        const settled = result.app && typeof result.text === 'string'
+          ? this.#stateResult(result, { disableDiff: disableDiff ?? true })
+          : { content: [], _meta: { 'opencu/engine': 'independent', ...(result.app ? { 'opencu/app': result.app } : {}) } };
+        const response = {
+          content: [{ type: 'text', text: summaryHeader }, ...settled.content],
+          _meta: { ...settled._meta, 'opencu/wait': waitMeta },
+        };
+        return this.#coordinates.after(method, args, response);
+      }
       this.#coordinates.before(method, args);
       let options = args;
       let completed = 0;
+      let lastAction;
+      let lastResult;
       let patternState;
       let patternDetails = {};
+      let batchMeta = {};
       if (inputs.has(method) || method === 'run_actions') {
         const { app, scope, ...parameters } = args;
         const actions = method === 'run_actions' ? args.actions : [{ method, ...parameters }];
@@ -331,35 +420,109 @@ export class OpenCURuntime {
         if (actions.some(action => action.method === 'wait' && (!Number.isInteger(action.ms) || action.ms < 1 || action.ms > 15000))) {
           throw Object.assign(new Error('wait.ms must be an integer from 1 to 15000; no input was sent.'), { code: 'INVALID_ARGUMENT' });
         }
-        for (const [index, { method: action, ...params }] of actions.entries()) {
+        if (method === 'run_actions' && this.#platform !== 'darwin'
+            && actions.some(action => action.until !== undefined || action.target !== undefined)) {
+          throw Object.assign(new Error('Inline until predicates and semantic target matching in run_actions are currently supported on macOS only; no input was sent.'), { code: 'UNSUPPORTED_PLATFORM' });
+        }
+        if (method === 'run_actions' && this.#platform === 'darwin') {
+          const scopeOptions = scope === undefined ? {} : { scope, scopeRequest: String(++this.#scopeRequest) };
+          const captureOptions = {
+            ...(args.lossless !== undefined ? { lossless: args.lossless } : {}),
+            ...(args.region !== undefined ? { region: args.region } : {}),
+          };
+          let batchResult;
           try {
-            const result = await this.#request(action, { ...params, app }, signal);
-            completed++;
-            patternState = result.lockedPattern ? result.state : undefined;
-            patternDetails = result.lockedPattern && result.pattern ? { 'opencu/pattern': result.pattern } : {};
-            if (result.outcome === 'unknown') {
-              // An AX timeout can mean that the action replaced its own window.
-              // Stop the batch; no automatic observation, retry or later input.
-              const observed = patternState ? this.#stateResult(patternState, { disableDiff: true }).content : [];
-              this.#lastText.clear(); // The required explicit read must return complete indexes.
-              return this.#coordinates.after(method, args, {
-                content: [{ type: 'text', text: result.message }, ...observed],
-                _meta: { 'opencu/app': result.app, 'opencu/engine': 'independent',
-                  'opencu/actionOutcome': 'unknown', 'opencu/actionsAttempted': completed, ...patternDetails,
-                  ...(result.stop ? { 'opencu/stop': result.stop.code } : {}) },
-              });
+            batchResult = await this.#request('run_actions', {
+              app,
+              actions,
+              includeScreenshot: args.includeScreenshot ?? false,
+              ...captureOptions,
+              observeAfter: true,
+              ...scopeOptions,
+            }, signal);
+          } catch (error) {
+            const isTimeout = !error.code && error.message.includes('timed out');
+            if (!isTimeout && !error.message.startsWith('Action ')) {
+              const stepNum = error.details?.failedStep ?? 1;
+              const earlier = error.details?.stepsCompleted ? ' Earlier actions may have run.' : '';
+              const retryHint = personStops.has(error.code) || error.code === 'PERSON_ACTIVE' || error.code === 'ACTION_OUTCOME_UNKNOWN' ? '' : ' Read state before retrying.';
+              error.message = `Action ${stepNum} failed: ${error.message}${earlier}${retryHint}`;
             }
-            if (patternState && index + 1 < actions.length) {
-              const remaining = actions.length - index - 1;
-              const response = this.#stateResult(patternState, { disableDiff: true });
-              response.content.unshift({ type: 'text', text: `Indexes were refreshed by a locked pattern action; ${remaining} remaining actions were not sent. Choose any next actions from this state.` });
-              Object.assign(response._meta, patternDetails, { 'opencu/actionsAttempted': completed, 'opencu/actionsNotSent': remaining });
+            throw error;
+          }
+          if (batchResult.waitEvents?.length) batchMeta['opencu/waitEvents'] = batchResult.waitEvents;
+          if (batchResult.outcome === 'unknown') {
+            this.#lastText.clear();
+            return this.#coordinates.after(method, args, {
+              content: [{ type: 'text', text: batchResult.message }],
+              _meta: {
+                'opencu/app': batchResult.app,
+                'opencu/engine': 'independent',
+                'opencu/actionOutcome': 'unknown',
+                'opencu/actionOutcomeCode': batchResult.code ?? 'ACTION_OUTCOME_UNKNOWN',
+                'opencu/actionsAttempted': batchResult.actionsAttempted ?? batchResult.stepsCompleted ?? 1,
+                'opencu/stepsCompleted': batchResult.stepsCompleted ?? 0,
+                ...(batchResult.stop ? { 'opencu/stop': batchResult.stop.code } : {}),
+                ...batchMeta,
+              },
+            });
+          }
+          completed = batchResult.stepsCompleted ?? actions.length;
+          batchMeta['opencu/stepsCompleted'] = completed;
+          if (batchResult.state) {
+            this.#needsObservation = false;
+            if (matchesWaitForText(batchResult.state, options.scope, options.waitForText)) {
+              const response = this.#stateResult(batchResult.state, options);
+              Object.assign(response._meta, batchMeta);
               return this.#coordinates.after(method, args, response);
             }
+            // Caller supplied waitForText not yet satisfied; continue polling without replaying actions.
+          } else if (batchResult.observationError) {
+            const obs = batchResult.observationError;
+            if (this.#agentDesktop || !['NO_ACCESSIBLE_WINDOW', 'SCREENSHOT_FAILED', 'WINDOW_CHANGED'].includes(obs.code)) {
+              const obsErr = Object.assign(
+                new Error(`All ${completed} actions returned, but their final observation failed. Do not repeat them; inspect state. ${obs.message}`),
+                { code: obs.code, details: obs.data },
+              );
+              const response = toolError(obsErr);
+              Object.assign(response._meta, batchMeta);
+              return this.#coordinates.after(method, args, response);
+            }
+            // Transient final observation error: fall through to #observe retry without replaying actions.
           }
-          catch (error) {
-            error.message = `Action ${index + 1} failed: ${error.message}${index === 0 && error.message.includes('No pattern was sent.') ? '' : ' Earlier actions may have run.'}${personStops.has(error.code) || error.code === 'PERSON_ACTIVE' ? '' : ' Read state before retrying.'}`;
-            throw error;
+        } else {
+          for (const [index, { method: action, ...params }] of actions.entries()) {
+            try {
+              const result = await this.#request(action, { ...params, app }, signal);
+              completed++;
+              lastAction = action;
+              lastResult = result;
+              patternState = result.lockedPattern ? result.state : undefined;
+              patternDetails = result.lockedPattern && result.pattern ? { 'opencu/pattern': result.pattern } : {};
+              if (result.outcome === 'unknown') {
+                // An AX timeout can mean that the action replaced its own window.
+                // Stop the batch; no automatic observation, retry or later input.
+                const observed = patternState ? this.#stateResult(patternState, { disableDiff: true }).content : [];
+                this.#lastText.clear(); // The required explicit read must return complete indexes.
+                return this.#coordinates.after(method, args, {
+                  content: [{ type: 'text', text: result.message }, ...observed],
+                  _meta: { 'opencu/app': result.app, 'opencu/engine': 'independent',
+                    'opencu/actionOutcome': 'unknown', 'opencu/actionsAttempted': completed, ...patternDetails,
+                    ...(result.stop ? { 'opencu/stop': result.stop.code } : {}) },
+                });
+              }
+              if (patternState && index + 1 < actions.length) {
+                const remaining = actions.length - index - 1;
+                const response = this.#stateResult(patternState, { disableDiff: true });
+                response.content.unshift({ type: 'text', text: `Indexes were refreshed by a locked pattern action; ${remaining} remaining actions were not sent. Choose any next actions from this state.` });
+                Object.assign(response._meta, patternDetails, { 'opencu/actionsAttempted': completed, 'opencu/actionsNotSent': remaining });
+                return this.#coordinates.after(method, args, response);
+              }
+            }
+            catch (error) {
+              error.message = `Action ${index + 1} failed: ${error.message}${index === 0 && error.message.includes('No pattern was sent.') ? '' : ' Earlier actions may have run.'}${personStops.has(error.code) || error.code === 'PERSON_ACTIVE' ? '' : ' Read state before retrying.'}`;
+              throw error;
+            }
           }
         }
       }
@@ -370,7 +533,8 @@ export class OpenCURuntime {
           // that observation so its indexes and unknown-outcome check agree.
           response = this.#stateResult(patternState, options);
         } else {
-          if (completed) await pause(100); // Let queued native input reach its app.
+          const settleMs = completed ? this.#resolvePostActionPauseMs(lastAction, lastResult, options) : 0;
+          if (settleMs > 0) await pause(settleMs); // Let queued native input reach its app.
           response = this.#stateResult(await this.#observe(method === 'activate_app' ? method : 'get_app_state', options, signal, method === 'get_app_state'), options);
         }
       } catch (error) {
@@ -392,7 +556,7 @@ export class OpenCURuntime {
             content: [...response.content, ...state.content] };
         }
       }
-      Object.assign(response._meta, patternDetails);
+      Object.assign(response._meta, patternDetails, batchMeta);
       return this.#coordinates.after(method, args, response);
     });
     this.#tail = run.catch(() => {});

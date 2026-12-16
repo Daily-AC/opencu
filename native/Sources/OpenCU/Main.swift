@@ -19,31 +19,13 @@ final class Engine {
     private var desktopCleanup: Task<Void, Never>?
 
     private let hub = AgentHub()
-    private let broadcaster = CompanionBroadcaster()
-    private let presence: PresenceController
+    private let presence = PresenceController()
     private var activeTask: Task<Any, Error>?
     private var activeSensitive = false
-    private var lastDeliveredPoint: CGPoint?
 
     init() {
-        presence = PresenceController(hub: hub)
         input.hub = hub
-        input.pointerDelivered = { [weak self] point, snapshot, click in
-            self?.lastDeliveredPoint = point
-            self?.presence.pointer(point, snapshot: snapshot, click: click)
-        }
-        input.dragStepDelivered = { [weak self] point, start, end, progress, snapshot in
-            guard let self else { return }
-            self.broadcaster.pointerMove(
-                identity: self.hub.identity,
-                snapshot: snapshot,
-                point: point,
-                from: start,
-                to: end,
-                progress: progress,
-                kind: .drag
-            )
-        }
+        input.onOpaqueFocusStolen = { [weak self] in self?.focusGuard.cancel() }
         input.requireInputAllowed = { [weak self] in
             guard let self else { throw CancellationError() }
             try self.requireAllowed("click")
@@ -65,38 +47,50 @@ final class Engine {
             try self.requireAllowed("get_app_state", screenshot: true)
             if self.ownsDesktop { try self.desktop.state.requireRunning() }
         }
-        presence.onPersonInteraction = { [weak self] in self?.focusGuard.cancel() }
+        presence.onPersonInteraction = { [weak self] in
+            self?.focusGuard.cancel()
+            self?.input.cancelOpaqueFocusWatch()
+        }
         presence.onStop = { [weak self] in
             guard let self else { return }
-            for fleet in self.presence.swarmAgents.values where fleet.companionConnected {
-                _ = self.broadcaster.send(CompanionEventPayload(identity: self.fleetIdentity(for: fleet), event: .stopped))
-            }
-            self.broadcaster.stopped(identity: self.hub.identity)
             if self.activeSensitive { self.activeTask?.cancel() }
             self.input.releaseFocus()
+            self.input.cancelOpaqueFocusWatch()
             if self.desktopOwner != nil {
                 self.desktop.latchPersonStop()
                 self.scheduleDesktopCleanup(keepFailure: true)
             }
         }
     }
+
     private func initializeDesktop() {
         guard desktopOwner == nil else { return }
         desktopOwner = AgentDesktopController(display: agentDisplay)
-        desktop.onInvalidate = { [weak self] in self?.snapshot = nil; self?.input.releaseFocus(); self?.focusGuard.cancel() }
+        desktop.onInvalidate = { [weak self] in
+            self?.snapshot = nil
+            self?.input.releaseFocus()
+            self?.input.cancelOpaqueFocusWatch()
+            self?.focusGuard.cancel()
+        }
         desktop.onPersonStop = { [weak self] in self?.presence.stop() }
         presence.onShowDesktop = { [weak self] in self?.desktopOwner?.showWindow() }
         desktop.onFailure = { [weak self] in self?.scheduleDesktopCleanup(keepFailure: true) }
         desktop.onInputPause = { [weak self] in
             self?.activeInterruption = self?.desktopOwner?.inputPause
-            self?.activeTask?.cancel(); self?.input.releaseFocus(); self?.focusGuard.cancel()
+            self?.activeTask?.cancel()
+            self?.input.releaseFocus()
+            self?.input.cancelOpaqueFocusWatch()
+            self?.focusGuard.cancel()
         }
     }
+
     func enqueue(_ id: String) throws { try requestQueue.enqueue(id) }
+
     private func requireAllowed(_ method: String, screenshot: Bool = false) throws {
         if desktopOwner?.state.stoppedByPerson == true { throw AgentDesktopState.stopError }
         try presence.state.requireAllowed(method, screenshot: screenshot)
     }
+
     private func scheduleDesktopCleanup(keepFailure: Bool) {
         activeTask?.cancel(); desktop.cancelConsent()
         guard desktopCleanup == nil else { return }
@@ -109,8 +103,9 @@ final class Engine {
             self.desktopCleanup = nil
         }
     }
+
     func control(_ method: String, _ args: Arguments) async throws -> Any {
-        if method == "agent_desktop_cancel" {
+        if method == "agent_desktop_cancel" || method == "cancel_request" {
             if let id = args["requestID"] as? String {
                 requestQueue.cancel(id)
                 if id == activeRequestID { activeTask?.cancel(); desktopOwner?.cancelConsent() }
@@ -129,34 +124,15 @@ final class Engine {
         presence.desktopVisible = false
         return result
     }
-    private func fleetIdentity(for state: SwarmAgentState) -> AgentIdentity {
-        AgentIdentity(
-            pid: getpid(),
-            agentId: state.agentId,
-            agentName: state.agentName,
-            agentColor: state.colorHex,
-            rgb: state.rgb,
-            slot: state.slot,
-            explicitName: true
-        )
-    }
 
-    func startSession() {
-        let identity = hub.register()
-        presence.syncAgentIdentity()
-        broadcaster.activate(identity: identity)
-    }
     func disconnected() {
-        for fleet in presence.swarmAgents.values where fleet.companionConnected {
-            _ = broadcaster.send(CompanionEventPayload(identity: fleetIdentity(for: fleet), event: .disconnected))
-        }
-        broadcaster.disconnect(identity: hub.identity)
-        hub.unregister()
         presence.disconnect()
         if activeSensitive || ownsDesktop { activeTask?.cancel() }
         desktopOwner?.cancelConsent()
         focusGuard.cancel()
+        input.cancelOpaqueFocusWatch()
     }
+
     func shutdown() async {
         disconnected()
         input.releaseFocus()
@@ -205,8 +181,6 @@ final class Engine {
     @MainActor
     private func acquireTargetLease(
         app: TargetApp,
-        companionApp: CompanionApp,
-        window: CompanionWindow?,
         method: String,
         includeScreenshot: Bool
     ) async throws -> (lease: AdvisoryFileLock.Lease, wasContended: Bool) {
@@ -223,17 +197,7 @@ final class Engine {
                 try self.requireAllowed(method, screenshot: includeScreenshot)
                 if self.ownsDesktop { try self.desktop.requireContinuation() }
             },
-            onContended: { [weak self] in
-                guard let self else { return }
-                contended = true
-                self.presence.setWaitingTurn(true)
-                self.broadcaster.waitingTurn(
-                    identity: self.hub.identity,
-                    app: companionApp,
-                    window: window,
-                    kind: CompanionActionKind(method: method)
-                )
-            }
+            onContended: { contended = true }
         )
         return (lease, contended)
     }
@@ -248,7 +212,9 @@ final class Engine {
         }
         if ownsDesktop {
             try desktop.state.requireRunning()
-            if method == "activate_app" { throw OpenCUError("BACKGROUND_INPUT_UNSUPPORTED", "Agent desktop is watch-only and uses background input. activate_app would take the person's foreground.") }
+            if method == "activate_app" {
+                throw OpenCUError("BACKGROUND_INPUT_UNSUPPORTED", "Agent desktop is watch-only and uses background input. activate_app would take the person's foreground.")
+            }
         }
         if method == "doctor" { return permissions() }
         if method == "list_apps" { return observer.listApps() }
@@ -257,17 +223,13 @@ final class Engine {
             guard presence.state.connected else { throw OpenCUError("ENGINE_DISCONNECTED", "The client disconnected. No input was sent.") }
             // Time can invalidate pixels while retaining the observed element objects.
             if let current = snapshot {
-                snapshot = WindowSnapshot(app: current.app, window: current.window, bounds: current.bounds,
-                    windowID: current.windowID, elements: current.elements, elementPaths: current.elementPaths,
-                    elementTraits: current.elementTraits, screenshotWidth: nil, screenshotHeight: nil,
-                    windowIsOpaque: current.windowIsOpaque)
+                snapshot = current.withoutScreenshot()
             }
             try await Task.sleep(nanoseconds: ms * 1_000_000)
             return ["ok": true]
         }
         let actions = ["click", "drag", "press_key", "type_text", "paste", "scroll", "set_value", "select_text", "perform_secondary_action"]
-        let swarmMethods = ["swarm_dispatch", "cluster_cursors"]
-        guard actions.contains(method) || ["get_app_state", "activate_app", "hover"].contains(method) || swarmMethods.contains(method) else {
+        guard actions.contains(method) || ["get_app_state", "activate_app", "wait_for_change", "run_actions"].contains(method) else {
             throw OpenCUError("METHOD_NOT_FOUND", "Unknown OpenCU operation: \(method)")
         }
         guard presence.state.connected else { throw OpenCUError("ENGINE_DISCONNECTED", "The client disconnected. No input was sent.") }
@@ -278,58 +240,29 @@ final class Engine {
         guard app.pid != getpid(), app.id != "dev.opencu.engine" else {
             throw OpenCUError("INVALID_TARGET", "OpenCU's own interface is reserved for the person and cannot be targeted.")
         }
-        let companionApp = CompanionApp(targetApp: app)
-        let priorWindow: CompanionWindow? = (snapshot?.app.pid == app.pid)
-            ? snapshot.flatMap { CompanionWindow(id: $0.windowID, bounds: $0.bounds) }
-            : nil
 
-        // Use a stable identity after resolution, so aliases do not carry a
-        // cursor across applications. Every observed window is checked as well.
         presence.called(target: String(app.pid), name: app.name)
 
-        if swarmMethods.contains(method) {
-            return try await performSwarmDispatch(args, app: app, companionApp: companionApp)
+        if method == "wait_for_change" {
+            return try await performWaitForChange(args, query: query, app: app)
         }
 
-        if method == "hover" {
-            if ownsDesktop { try desktop.requireInput(app, snapshot: snapshot) }
-            defer { if ownsDesktop { desktop.endInput() } }
-            guard let current = snapshot, current.app.pid == app.pid, current.app.id == app.id else {
-                throw OpenCUError("OBSERVATION_REQUIRED", "Read this application's state before hovering. No pointer movement was shown.")
-            }
-            let (hoverPoint, hoverRect) = try input.resolveHoverTarget(args: args, snapshot: current)
-            presence.badge(method: "hover", args: args, snapshot: current)
-            let hoverDistance = presence.glideTo(hoverPoint, selectionRect: hoverRect, snapshot: current)
-            broadcaster.pointerMove(identity: hub.identity, snapshot: current, point: hoverPoint, kind: .click)
-            if hoverDistance > 8 {
-                let flight = min(0.26, max(0.10, Double(hoverDistance) / 900.0))
-                try await Task.sleep(nanoseconds: UInt64(flight * 1_000_000_000))
-                try requireAllowed(method)
-            }
-            return ["ok": true, "app": app.json, "point": ["x": hoverPoint.x, "y": hoverPoint.y]]
+        if method == "run_actions" {
+            return try await performRunActions(args, query: query, app: app)
         }
 
-        // Read-only `get_app_state` NEVER acquires `pid-<pid>.lock`, allowing N agents
-        // to observe the same window and place coexisting cursors completely in parallel.
+        // Read-only `get_app_state` never acquires `pid-<pid>.lock`.
         if method == "get_app_state" || method == "activate_app" {
             var activationLease: AdvisoryFileLock.Lease?
-            defer {
-                presence.setWaitingTurn(false)
-                activationLease?.release()
-            }
+            defer { activationLease?.release() }
             if method == "activate_app" {
                 let acquired = try await acquireTargetLease(
                     app: app,
-                    companionApp: companionApp,
-                    window: priorWindow,
                     method: method,
                     includeScreenshot: args["includeScreenshot"] as? Bool ?? false
                 )
                 activationLease = acquired.lease
-                if acquired.wasContended { presence.setWaitingTurn(false) }
                 input.noteTurnAcquired(contended: acquired.wasContended)
-                if let current = snapshot, current.app.pid == app.pid { presence.badge(method: method, args: args, snapshot: current) }
-                broadcaster.actionStart(identity: hub.identity, app: companionApp, window: priorWindow, action: CompanionAction(kind: .activateApp))
                 input.releaseFocus()
                 focusGuard.cancel()
                 guard app.application.activate(options: []) else {
@@ -345,48 +278,26 @@ final class Engine {
                 // Stage Manager animates the rendered window after focus changes.
                 try await Task.sleep(nanoseconds: 250_000_000)
             }
-            let scope: ScopeSelection<MacScopeRoot>.Selection?
-            if args["scope"] != nil {
-                let index = try finiteNumber(args, "scope")
-                guard index >= 1, index < Double(Int.max), index.rounded(.towardZero) == index else {
-                    throw OpenCUError("INVALID_ARGUMENT", "scope must be a positive integer.")
-                }
-                var elements: [Int: MacScopeRoot] = [:]
-                if let current = snapshot, current.app.pid == app.pid, current.app.id == app.id,
-                   current.app.application.launchDate == app.application.launchDate,
-                   let element = current.elements[Int(index)], let path = current.elementPaths[Int(index)] {
-                    elements[Int(index)] = MacScopeRoot(identity: AXIdentity(element), path: path, windowIsOpaque: current.isOpaque)
-                }
-                scope = scopes.select(index: Int(index), request: args["scopeRequest"] as? String,
-                    app: "\(app.pid):\(String(describing: app.application.launchDate)):\(query)", elements: elements)
-            } else {
-                scopes.clearRequest()
-                scope = nil
-            }
+            let scope = try resolveScopeSelection(args: args, app: app, query: query)
+            let captureOptions = try CaptureOptions.parse(args)
             // A failed read must not leave a previous window usable for input.
             snapshot = nil
-            observer.willObserveWindow = { [weak self] window in
-                self?.presence.badge(method: method, args: args, snapshot: window)
-            }
-            defer { observer.willObserveWindow = nil }
             let admitted = ownsDesktop ? try await desktop.prepareObservation(app, explicit: args["desktopExplicitObservation"] as? Bool == true) : true
             observer.requireWindowAllowed = ownsDesktop && admitted ? { [weak self] candidate in
                 try self?.agentDisplay.requireAdmitted(candidate)
             } : nil
             defer { observer.requireWindowAllowed = nil }
             let observedGeneration = ownsDesktop ? desktop.state.generation : nil
-            let state = try await observer.observe(app, includeScreenshot: admitted && (args["includeScreenshot"] as? Bool ?? false), reduced: ownsDesktop && !admitted, scope: scope)
+            let state = try await observer.observe(
+                app,
+                includeScreenshot: admitted && (args["includeScreenshot"] as? Bool ?? false),
+                captureOptions: captureOptions,
+                reduced: ownsDesktop && !admitted,
+                scope: scope,
+                agentDesktopAdmitted: ownsDesktop && admitted,
+                opaqueFocusLatched: input.isOpaqueFocusLatched(pid: app.pid)
+            )
             if let observedGeneration { try desktop.state.requireGeneration(observedGeneration) }
-            presence.observed(state.snapshot)
-            broadcaster.observed(identity: hub.identity, snapshot: state.snapshot)
-            if method == "activate_app" {
-                broadcaster.actionDone(
-                    identity: hub.identity,
-                    app: CompanionApp(targetApp: state.snapshot.app),
-                    window: CompanionWindow(id: state.snapshot.windowID, bounds: state.snapshot.bounds),
-                    action: CompanionAction(kind: .activateApp)
-                )
-            }
             var result = state.json
             if ownsDesktop {
                 if admitted { try desktop.observed(state.snapshot, generation: observedGeneration!) }
@@ -405,542 +316,378 @@ final class Engine {
             throw OpenCUError("OBSERVATION_REQUIRED", "Read this application's state before sending input. No input was sent.")
         }
         // An action may change geometry even when it ultimately reports failure.
-        snapshot = WindowSnapshot(app: current.app, window: current.window, bounds: current.bounds,
-                                  windowID: current.windowID, elements: current.elements, elementPaths: current.elementPaths,
-                                  elementTraits: current.elementTraits,
-                                  screenshotWidth: nil, screenshotHeight: nil, windowIsOpaque: current.windowIsOpaque)
-
-        // Launch cursor flight, wireframe target highlight, and companion `action_start`
-        // BEFORE acquiring `pid-<pid>.lock` so coexisting agents fly simultaneously!
-        presence.badge(method: method, args: args, snapshot: current)
-        let targetWin = CompanionWindow(id: current.windowID, bounds: current.bounds)
-        let visuals = input.previewActionVisuals(method: method, args: args, snapshot: current)
-        let startAction = visuals.companion
-        let glideDistance = presence.glideTo(
-            visuals.cursorPoint,
-            selectionRect: visuals.selectionRect,
-            snapshot: current,
-            isDrag: method == "drag"
-        )
-        lastDeliveredPoint = nil
-        if let startAction {
-            broadcaster.actionStart(identity: hub.identity, app: companionApp, window: targetWin, action: startAction)
-        }
-        if glideDistance > 12 {
-            let preLockFlight = min(0.22, max(0.12, Double(glideDistance) / 1100.0))
-            try await Task.sleep(nanoseconds: UInt64(preLockFlight * 1_000_000_000))
-            try requireAllowed(method)
-            if ownsDesktop { try desktop.requireContinuation() }
-        }
-
-        // Hold `pid-<pid>.lock` ONLY around the atomic input delivery!
-        let acquired = try await acquireTargetLease(
-            app: app,
-            companionApp: companionApp,
-            window: targetWin,
-            method: method,
-            includeScreenshot: false
-        )
-        let pidLease = acquired.lease
-        defer {
-            presence.setWaitingTurn(false)
-            pidLease.release()
-        }
-        if acquired.wasContended {
-            presence.setWaitingTurn(false)
-        }
-        input.noteTurnAcquired(contended: acquired.wasContended)
-        input.releaseFocus(unlessTarget: app.pid)
-        focusGuard.protect(target: app.pid)
-        let effect = try await input.perform(method: method, args: args, snapshot: current)
-        if let startAction {
-            let doneAction: CompanionAction
-            if startAction.kind == .drag {
-                doneAction = CompanionAction(kind: .drag, point: startAction.to ?? CompanionPoint(cgPoint: lastDeliveredPoint),
-                                             from: startAction.from, to: startAction.to, progress: 1.0)
-            } else {
-                doneAction = CompanionAction(kind: startAction.kind,
-                                             point: CompanionPoint(cgPoint: lastDeliveredPoint) ?? startAction.point)
-            }
-            broadcaster.actionDone(identity: hub.identity, app: companionApp, window: targetWin, action: doneAction)
-        }
-        observer.record(effect, pid: app.pid)
+        snapshot = current.withoutScreenshot()
+        let effect = try await executeSingleInput(method: method, args: args, app: app, current: current)
         if effect.requiresObservation { snapshot = nil }
         var result = effect.actionResult
+        if input.lastActionWasSynchronous && !effect.requiresObservation {
+            result["synchronous"] = true
+        }
         result["app"] = app.json
         return result
     }
 
     @MainActor
-    private func performSwarmDispatch(_ args: Arguments, app: TargetApp, companionApp: CompanionApp) async throws -> Any {
-        dispatchPrecondition(condition: .onQueue(.main))
-        if ownsDesktop { try desktop.requireInput(app, snapshot: snapshot) }
-        defer { if ownsDesktop { desktop.endInput() } }
-        guard let current = snapshot, current.app.pid == app.pid, current.app.id == app.id else {
-            throw OpenCUError("OBSERVATION_REQUIRED", "Read this application's state before dispatching a cursor swarm. No pointers were shown.")
-        }
-        guard !current.bounds.isEmpty, !current.bounds.isNull else {
-            throw OpenCUError("NO_ACCESSIBLE_WINDOW", "Swarm cursor dispatch requires an observed on-screen window.")
-        }
+    private func executeSingleInput(
+        method: String,
+        args: Arguments,
+        app: TargetApp,
+        current: WindowSnapshot
+    ) async throws -> MenuEffect {
+        try requireAllowed(method)
+        if ownsDesktop { try desktop.requireContinuation() }
 
-        func finiteOrNil(_ raw: Any?) -> Double? {
-            guard let num = raw as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID() else { return nil }
-            let val = num.doubleValue
-            return val.isFinite ? val : nil
+        // Hold `pid-<pid>.lock` ONLY around the atomic input delivery.
+        let acquired = try await acquireTargetLease(
+            app: app,
+            method: method,
+            includeScreenshot: false
+        )
+        let pidLease = acquired.lease
+        defer { pidLease.release() }
+        input.noteTurnAcquired(contended: acquired.wasContended)
+        input.releaseFocus(unlessTarget: app.pid)
+        if current.isOpaque && !current.app.isFrontmost {
+            focusGuard.cancel()
+        } else {
+            focusGuard.protect(target: app.pid)
         }
+        let effect = try await input.perform(method: method, args: args, snapshot: current)
+        observer.record(effect, pid: app.pid)
+        return effect
+    }
 
-        let clear = args["clear"] as? Bool ?? false
-        let defaultSpace = ((args["coordSpace"] ?? args["coord_space"]) as? String ?? "window")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-        let hasHudText = args.keys.contains("hudText") || args.keys.contains("hud_text")
-        let hudText = (args["hudText"] ?? args["hud_text"]) as? String
-        let hasHudProgress = args.keys.contains("hudProgress") || args.keys.contains("hud_progress")
-        let hudProgress = finiteOrNil(args["hudProgress"] ?? args["hud_progress"])
-        let rawAgents = args["agents"] as? [Arguments] ?? []
-        let targetWin = CompanionWindow(id: current.windowID, bounds: current.bounds)
-
-        if clear && rawAgents.isEmpty && !hasHudText && !hasHudProgress {
-            let removed = presence.clearSwarm()
-            for entry in removed {
-                _ = broadcaster.send(CompanionEventPayload(
-                    identity: fleetIdentity(for: entry),
-                    event: .disconnected,
-                    app: companionApp,
-                    window: targetWin
-                ))
-            }
-            return ["ok": true, "activeCount": 0, "deliveredCount": 0, "app": app.json]
-        }
-
-        func resolvePoint(x: Double?, y: Double?, space: String) throws -> CGPoint? {
-            guard let x, let y else { return nil }
-            if space == "pixel" {
-                guard let width = current.screenshotWidth, let height = current.screenshotHeight, width > 0, height > 0 else {
-                    throw OpenCUError("SCREENSHOT_REQUIRED", "coordSpace=\"pixel\" requires a screenshot from get_app_state")
-                }
-                return CursorMotion.screenPoint(
-                    pixel: CGPoint(x: x, y: y),
-                    pixels: CGSize(width: width, height: height),
-                    bounds: current.bounds
-                )
-            }
-            if space == "screen" {
-                let safe = current.bounds.insetBy(dx: min(8, current.bounds.width * 0.04), dy: min(8, current.bounds.height * 0.04))
-                if safe.isEmpty || safe.isNull { return CGPoint(x: x, y: y) }
-                return CGPoint(x: min(safe.maxX, max(safe.minX, x)), y: min(safe.maxY, max(safe.minY, y)))
-            }
-            // Default `"window"` space: relative to `current.bounds.origin`, with graceful fallback if screen points were supplied.
-            if x >= 0, y >= 0, x <= current.bounds.width, y <= current.bounds.height {
-                return CGPoint(x: current.bounds.minX + x, y: current.bounds.minY + y)
-            }
-            let asScreen = CGPoint(x: x, y: y)
-            if current.bounds.insetBy(dx: -8, dy: -8).contains(asScreen) {
-                return asScreen
-            }
-            let clampedX = min(current.bounds.maxX - 8, max(current.bounds.minX + 8, current.bounds.minX + x))
-            let clampedY = min(current.bounds.maxY - 8, max(current.bounds.minY + 8, current.bounds.minY + y))
-            return CGPoint(x: clampedX, y: clampedY)
-        }
-
-        func resolveSelectionRect(raw: Any?, center: CGPoint?, width: Double?, height: Double?, space: String) throws -> CGRect? {
-            if let dict = raw as? Arguments,
-               let rx = finiteOrNil(dict["x"]),
-               let ry = finiteOrNil(dict["y"]),
-               let rw = finiteOrNil(dict["width"] ?? dict["w"]),
-               let rh = finiteOrNil(dict["height"] ?? dict["h"]),
-               rw > 2, rh > 2,
-               let origin = try resolvePoint(x: rx, y: ry, space: space) {
-                if space == "pixel",
-                   let sw = current.screenshotWidth, let sh = current.screenshotHeight, sw > 0, sh > 0 {
-                    let scaledW = CGFloat(rw) * current.bounds.width / CGFloat(sw)
-                    let scaledH = CGFloat(rh) * current.bounds.height / CGFloat(sh)
-                    return CGRect(x: origin.x, y: origin.y, width: scaledW, height: scaledH)
-                }
-                return CGRect(x: origin.x, y: origin.y, width: CGFloat(rw), height: CGFloat(rh))
-            }
-            if let arr = raw as? [Any], arr.count == 4,
-               let rx = finiteOrNil(arr[0]),
-               let ry = finiteOrNil(arr[1]),
-               let rw = finiteOrNil(arr[2]),
-               let rh = finiteOrNil(arr[3]),
-               rw > 2, rh > 2,
-               let origin = try resolvePoint(x: rx, y: ry, space: space) {
-                return CGRect(x: origin.x, y: origin.y, width: CGFloat(rw), height: CGFloat(rh))
-            }
-            if let center, let w = width, let h = height, w > 2, h > 2 {
-                return CGRect(x: center.x - w / 2, y: center.y - h / 2, width: w, height: h)
-            }
+    @MainActor
+    private func resolveScopeSelection(
+        args: Arguments,
+        app: TargetApp,
+        query: String
+    ) throws -> ScopeSelection<MacScopeRoot>.Selection? {
+        guard args["scope"] != nil else {
+            scopes.clearRequest()
             return nil
         }
+        let index = try finiteNumber(args, "scope")
+        guard index >= 1, index < Double(Int.max), index.rounded(.towardZero) == index else {
+            throw OpenCUError("INVALID_ARGUMENT", "scope must be a positive integer.")
+        }
+        var elements: [Int: MacScopeRoot] = [:]
+        if let current = snapshot, current.app.pid == app.pid, current.app.id == app.id,
+           current.app.application.launchDate == app.application.launchDate,
+           let element = current.elements[Int(index)], let path = current.elementPaths[Int(index)] {
+            elements[Int(index)] = MacScopeRoot(identity: AXIdentity(element), path: path, windowIsOpaque: current.isOpaque)
+        }
+        return scopes.select(
+            index: Int(index),
+            request: args["scopeRequest"] as? String,
+            app: "\(app.pid):\(String(describing: app.application.launchDate)):\(query)",
+            elements: elements
+        )
+    }
 
-        struct DeliveryPlan {
-            let agentId: String
-            let mode: SwarmAgentMode
-            let element: AXUIElement?
-            let startPoint: CGPoint
-            let targetPoint: CGPoint
-            let arrivalDelay: TimeInterval
-            let dragDurationMs: Double
-            let deliver: Bool
-            let emitCompanion: Bool
+    @MainActor
+    private func observeSettledState(
+        app: TargetApp,
+        args: Arguments,
+        includeScreenshot: Bool,
+        scope: ScopeSelection<MacScopeRoot>.Selection?
+    ) async throws -> Arguments {
+        let captureOptions = try CaptureOptions.parse(args)
+        snapshot = nil
+        let admitted = ownsDesktop ? try await desktop.prepareObservation(app, explicit: false) : true
+        observer.requireWindowAllowed = ownsDesktop && admitted ? { [weak self] candidate in
+            try self?.agentDisplay.requireAdmitted(candidate)
+        } : nil
+        defer { observer.requireWindowAllowed = nil }
+        let observedGeneration = ownsDesktop ? desktop.state.generation : nil
+        let state = try await observer.observe(
+            app,
+            includeScreenshot: admitted && includeScreenshot,
+            captureOptions: captureOptions,
+            reduced: ownsDesktop && !admitted,
+            scope: scope,
+            agentDesktopAdmitted: ownsDesktop && admitted,
+            opaqueFocusLatched: input.isOpaqueFocusLatched(pid: app.pid)
+        )
+        if let observedGeneration { try desktop.state.requireGeneration(observedGeneration) }
+        var result = state.json
+        if ownsDesktop {
+            if admitted { try desktop.observed(state.snapshot, generation: observedGeneration!) }
+            else {
+                result["text"] = state.text + "\nAgent desktop: reduced, read-only. Reason: \(desktop.observationConsent). No screenshot or input is allowed. Declined/expired windows stay reduced until tool stop and a new start."
+            }
+            result["agentDesktop"] = ["windowState": admitted ? "admitted" : "reduced", "consent": desktop.observationConsent, "generation": desktop.state.generation]
+        }
+        snapshot = admitted ? state.snapshot : nil
+        return result
+    }
+
+    @MainActor
+    private func performWaitForChange(
+        _ args: Arguments,
+        query: String,
+        app: TargetApp
+    ) async throws -> Any {
+        let spec = try WaitSpec.parse(args)
+        _ = try CaptureOptions.parse(args)
+        try requireAllowed("wait_for_change", screenshot: spec.needsLuma || spec.includeScreenshot)
+        if ownsDesktop { try desktop.requireContinuation() }
+
+        guard let current = snapshot,
+              current.app.pid == app.pid,
+              current.app.id == app.id,
+              current.app.application.launchDate == app.application.launchDate else {
+            throw OpenCUError("OBSERVATION_REQUIRED", "Read this application's state before calling wait_for_change.")
+        }
+        guard let targetWindow = current.window else {
+            throw OpenCUError("NO_ACCESSIBLE_WINDOW", "wait_for_change requires one previously observed window.")
         }
 
-        var specs: [PresenceController.SwarmAgentSpec] = []
-        var plans: [DeliveryPlan] = []
-        specs.reserveCapacity(rawAgents.count)
-        plans.reserveCapacity(rawAgents.count)
+        let scope = try resolveScopeSelection(args: args, app: app, query: query)
+        // Waiting invalidates prior pixel coordinates until a fresh screenshot is requested.
+        snapshot = current.withoutScreenshot()
 
-        for (index, item) in rawAgents.enumerated() {
-            let rawSlot = (item["slot"] as? NSNumber)?.intValue ?? index
-            let palette = AgentSlotPalette.entry(for: rawSlot)
-            let slot = palette.slot
-            let agentId = AgentConfig.sanitize((item["agentId"] ?? item["agent_id"]) as? String, maxCount: 64)
-                ?? "swarm-\(slot + 1)"
-            let agentName = AgentConfig.sanitize((item["agentName"] ?? item["agent_name"]) as? String, maxCount: 24)
-                ?? palette.defaultName
-            let parsedColor = AgentRGB.parseHex((item["agentColor"] ?? item["agent_color"] ?? item["color"]) as? String)
-            let colorHex = parsedColor?.hex ?? palette.hex
-            let rgb = parsedColor?.rgb ?? palette.rgb
-            let mode = SwarmAgentMode.parse(item["mode"] as? String)
-            let space = ((item["coordSpace"] ?? item["coord_space"]) as? String ?? defaultSpace)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .lowercased()
+        let eventSource = AXChangeEventSource(pid: app.pid, window: targetWindow)
+        defer { eventSource.stop() }
 
-            var resolvedElem: AXUIElement?
-            var elemPoint: CGPoint?
-            var elemRect: CGRect?
-            if let rawElemIdx = finiteOrNil(item["element_index"] ?? item["elementIndex"]),
-               rawElemIdx >= 0, rawElemIdx.rounded(.towardZero) == rawElemIdx {
-                let target = try input.resolveIndexedTarget(index: Int(rawElemIdx), snapshot: current)
-                resolvedElem = target.element
-                elemPoint = target.point
-                elemRect = target.selectionRect
-            }
-
-            let pt = try resolvePoint(x: finiteOrNil(item["x"]), y: finiteOrNil(item["y"]), space: space) ?? elemPoint
-            let fromPt = try resolvePoint(
-                x: finiteOrNil(item["fromX"] ?? item["from_x"]),
-                y: finiteOrNil(item["fromY"] ?? item["from_y"]),
-                space: space
+        let waitResult: WaitResult
+        do {
+            waitResult = try await ChangeWatcherRunner.run(
+                spec: spec,
+                checkSafety: { [weak self] in
+                    guard let self else { throw CancellationError() }
+                    guard self.presence.state.connected else {
+                        throw OpenCUError("ENGINE_DISCONNECTED", "The client disconnected while waiting for change.")
+                    }
+                    try self.requireAllowed("wait_for_change", screenshot: spec.needsLuma)
+                    if desktopLocked() {
+                        throw OpenCUError("SCREEN_LOCKED", "macOS is locked. Unlock this Mac before waiting for window changes.")
+                    }
+                    if self.ownsDesktop { try self.desktop.requireContinuation() }
+                    try Task.checkCancellation()
+                },
+                probe: { [weak self] needLuma in
+                    guard let self else { throw CancellationError() }
+                    return try await self.observer.probeWindowState(
+                        snapshot: current,
+                        scope: scope,
+                        captureLuma: needLuma,
+                        roi: spec.primaryCaptureROI,
+                        nowMs: ProcessInfo.processInfo.systemUptime * 1000.0
+                    )
+                },
+                eventStream: eventSource.stream
             )
-            let toPt = try resolvePoint(
-                x: finiteOrNil(item["toX"] ?? item["to_x"]),
-                y: finiteOrNil(item["toY"] ?? item["to_y"]),
-                space: space
-            )
+        } catch let error as OpenCUError where error.code == "WINDOW_CHANGED" {
+            snapshot = nil
+            throw error
+        }
 
-            let defaultDurationMs = (mode == .drag) ? 650.0 : (CursorMotion.defaultGlideDuration * 1000.0)
-            let durationMs = min(5000.0, max(40.0, finiteOrNil(item["durationMs"] ?? item["duration_ms"]) ?? defaultDurationMs))
-            let delayMs = min(4000.0, max(0.0, finiteOrNil(item["delayMs"] ?? item["delay_ms"]) ?? 0.0))
-            let holdMs = min(60000.0, max(1500.0, finiteOrNil(item["holdMs"] ?? item["hold_ms"]) ?? 15000.0))
-            let deliverClick = (item["deliverClick"] ?? item["deliver_click"]) as? Bool ?? false
-            let emitCompanion = (item["emitCompanion"] ?? item["emit_companion"]) as? Bool ?? false
-            let guideLines = (item["guideLines"] ?? item["guide_lines"]) as? Bool ?? true
-            let showTag = (item["showTag"] ?? item["show_tag"]) as? Bool ?? true
+        try requireAllowed("wait_for_change", screenshot: spec.includeScreenshot)
+        try Task.checkCancellation()
 
-            let primaryDest = toPt ?? pt
-            let selRect = try resolveSelectionRect(
-                raw: item["selectionRect"] ?? item["selection_rect"],
-                center: primaryDest,
-                width: finiteOrNil(item["width"] ?? item["w"]),
-                height: finiteOrNil(item["height"] ?? item["h"]),
-                space: space
-            ) ?? elemRect
+        let settled = try await observeSettledState(
+            app: app,
+            args: args,
+            includeScreenshot: spec.includeScreenshot,
+            scope: scope
+        )
+        var response = settled
+        for (key, value) in waitResult.json {
+            response[key] = value
+        }
+        return response
+    }
 
-            // For `deliverClick: true` in `.drag` mode, let the cursor glide quickly to `startPt` first,
-            // then stream 60Hz `deliverSwarmDrag` from `startPt -> endPt` over `durationMs`!
-            let specFromPoint: CGPoint?
-            let specToPoint: CGPoint?
-            let specDuration: TimeInterval
-            if mode == .drag && deliverClick, let startDrag = fromPt ?? pt {
-                specFromPoint = nil
-                specToPoint = startDrag
-                specDuration = min(0.24, CursorMotion.defaultGlideDuration)
-            } else {
-                specFromPoint = fromPt
-                specToPoint = toPt
-                specDuration = durationMs / 1000.0
+    @MainActor
+    private func performRunActions(
+        _ args: Arguments,
+        query: String,
+        app: TargetApp
+    ) async throws -> Any {
+        let steps = try BatchStep.parseSteps(args["actions"])
+        _ = try CaptureOptions.parse(args)
+        let needsSnapshot = steps.contains { $0.method != "wait" || $0.until != nil }
+        if ownsDesktop && needsSnapshot { try desktop.requireInput(app, snapshot: snapshot) }
+        defer { if ownsDesktop && needsSnapshot { desktop.endInput() } }
+
+        var activeSnapshot: WindowSnapshot?
+        if needsSnapshot {
+            guard let current = snapshot,
+                  current.app.pid == app.pid,
+                  current.app.id == app.id,
+                  current.app.application.launchDate == app.application.launchDate else {
+                throw OpenCUError("OBSERVATION_REQUIRED", "Read this application's state before sending input. No input was sent.")
             }
+            activeSnapshot = current
+        } else if let current = snapshot, current.app.pid == app.pid, current.app.id == app.id {
+            activeSnapshot = current
+        }
 
-            let spec = PresenceController.SwarmAgentSpec(
-                agentId: agentId,
-                agentName: agentName,
-                colorHex: colorHex,
-                rgb: rgb,
-                slot: slot,
-                mode: mode,
-                point: pt,
-                fromPoint: specFromPoint,
-                toPoint: specToPoint,
-                duration: specDuration,
-                delay: delayMs / 1000.0,
-                orbitRadius: finiteOrNil(item["radius"] ?? item["orbitRadius"]).map { CGFloat(max(16, $0)) },
-                orbitAngularSpeed: finiteOrNil(item["angularSpeed"] ?? item["orbitSpeed"]),
-                orbitPhase: finiteOrNil(item["phase"] ?? item["orbitPhase"]),
-                selectionRect: selRect,
-                guideLines: guideLines,
-                showTag: showTag,
-                holdDuration: holdMs / 1000.0,
-                emitCompanion: emitCompanion
-            )
-            specs.append(spec)
+        let scope = try resolveScopeSelection(args: args, app: app, query: query)
+        let hasFreshScreenshot = activeSnapshot?.screenshotWidth != nil && activeSnapshot?.screenshotHeight != nil
+        let baselineDialogs = Set(activeSnapshot?.activeDialogs.map(\.id) ?? [])
+        var lastStepSynchronous = false
 
-            let effectiveTarget = primaryDest ?? PresenceArtwork.anchorPoint(forSlot: slot, within: current.bounds)
-            let effectiveStart = fromPt ?? pt ?? effectiveTarget
-            let arrivalDelay: TimeInterval
-            if mode == .drag && deliverClick {
-                arrivalDelay = (delayMs / 1000.0) + specDuration
-            } else {
-                arrivalDelay = (delayMs / 1000.0) + (durationMs / 1000.0)
-            }
-            plans.append(
-                DeliveryPlan(
-                    agentId: agentId,
-                    mode: mode,
-                    element: resolvedElem,
-                    startPoint: effectiveStart,
-                    targetPoint: effectiveTarget,
-                    arrivalDelay: arrivalDelay,
-                    dragDurationMs: durationMs,
-                    deliver: deliverClick && (mode == .click || mode == .drag),
-                    emitCompanion: emitCompanion && mode != .dismiss
+        let outcome = try await BatchRunner.run(
+            steps: steps,
+            hasFreshScreenshot: hasFreshScreenshot,
+            baselineDialogIDs: baselineDialogs,
+            checkSafety: { [weak self] in
+                guard let self else { throw CancellationError() }
+                guard self.presence.state.connected else {
+                    throw OpenCUError("ENGINE_DISCONNECTED", "The client disconnected. No further input was sent.")
+                }
+                try self.requireAllowed("run_actions")
+                if desktopLocked() {
+                    throw OpenCUError("SCREEN_LOCKED", "macOS is locked. Unlock this Mac before continuing.")
+                }
+                if self.ownsDesktop { try self.desktop.requireContinuation() }
+                try Task.checkCancellation()
+            },
+            checkWindowState: { [weak self] step, needElements in
+                guard let self else { throw CancellationError() }
+                guard let current = activeSnapshot else {
+                    if step.method == "wait" && step.until == nil {
+                        return BatchWindowCheck(sameWindow: true)
+                    }
+                    throw OpenCUError("OBSERVATION_REQUIRED", "Read this application's state before sending input.")
+                }
+                let result = try self.observer.checkBatchWindowState(for: current, needElements: needElements)
+                if let refreshed = result.refreshedSnapshot {
+                    activeSnapshot = refreshed
+                    self.snapshot = refreshed
+                }
+                return result.check
+            },
+            executeStep: { [weak self] step, _, resolvedElementIndex in
+                guard let self else { throw CancellationError() }
+                if step.method == "wait" {
+                    lastStepSynchronous = true
+                    if let cur = activeSnapshot {
+                        let noShot = cur.withoutScreenshot()
+                        activeSnapshot = noShot
+                        self.snapshot = noShot
+                    }
+                    let ms = try waitMilliseconds(step.params)
+                    try await Task.sleep(nanoseconds: ms * 1_000_000)
+                    return .ok
+                }
+                guard let stepSnapshot = activeSnapshot else {
+                    throw OpenCUError("OBSERVATION_REQUIRED", "Read this application's state before sending input.")
+                }
+                var stepArgs = step.params
+                if let resolvedElementIndex {
+                    stepArgs["element_index"] = resolvedElementIndex
+                }
+                let consumed = stepSnapshot.withoutScreenshot()
+                activeSnapshot = consumed
+                self.snapshot = consumed
+
+                let effect = try await self.executeSingleInput(
+                    method: step.method,
+                    args: stepArgs,
+                    app: app,
+                    current: stepSnapshot
                 )
-            )
-        }
-
-        let explicitHideHost = (args["hideHostCursor"] ?? args["hide_host_cursor"]) as? Bool
-        let hideHostCursor = explicitHideHost ?? specs.contains { $0.agentId == hub.identity.agentId }
-
-        let disconnectedStates = presence.applySwarm(
-            specs: specs,
-            snapshot: current,
-            clearExisting: clear,
-            hideHostCursor: hideHostCursor,
-            hudText: hudText,
-            updateHudText: hasHudText,
-            hudProgress: hudProgress,
-            updateHudProgress: hasHudProgress
+                lastStepSynchronous = self.input.lastActionWasSynchronous && !effect.requiresObservation
+                if effect.requiresObservation {
+                    activeSnapshot = nil
+                    self.snapshot = nil
+                    return .unknownOutcome(message: MenuEffect.unconfirmedMessage)
+                }
+                return .ok
+            },
+            runUntil: { [weak self] untilSpec, _ in
+                guard let self else { throw CancellationError() }
+                guard let current = activeSnapshot, let targetWindow = current.window else {
+                    throw OpenCUError("NO_ACCESSIBLE_WINDOW", "Inline until wait requires an observed window.")
+                }
+                let eventSource = AXChangeEventSource(pid: app.pid, window: targetWindow)
+                defer { eventSource.stop() }
+                let waitResult = try await ChangeWatcherRunner.run(
+                    spec: untilSpec,
+                    checkSafety: { [weak self] in
+                        guard let self else { throw CancellationError() }
+                        guard self.presence.state.connected else {
+                            throw OpenCUError("ENGINE_DISCONNECTED", "The client disconnected while waiting in run_actions.")
+                        }
+                        try self.requireAllowed("run_actions", screenshot: untilSpec.needsLuma)
+                        if desktopLocked() {
+                            throw OpenCUError("SCREEN_LOCKED", "macOS is locked. Unlock this Mac before continuing.")
+                        }
+                        if self.ownsDesktop { try self.desktop.requireContinuation() }
+                        try Task.checkCancellation()
+                    },
+                    probe: { [weak self] needLuma in
+                        guard let self else { throw CancellationError() }
+                        return try await self.observer.probeWindowState(
+                            snapshot: current,
+                            scope: nil,
+                            captureLuma: needLuma,
+                            roi: untilSpec.primaryCaptureROI,
+                            nowMs: ProcessInfo.processInfo.systemUptime * 1000.0
+                        )
+                    },
+                    eventStream: eventSource.stream
+                )
+                if waitResult.matched, let refreshed = try? self.observer.checkBatchWindowState(for: current, needElements: true).refreshedSnapshot {
+                    activeSnapshot = refreshed
+                    self.snapshot = refreshed
+                }
+                return waitResult
+            }
         )
 
-        for entry in disconnectedStates {
-            _ = broadcaster.send(CompanionEventPayload(
-                identity: fleetIdentity(for: entry),
-                event: .disconnected,
-                app: companionApp,
-                window: targetWin
-            ))
-        }
+        switch outcome {
+        case .unknownOutcome(let stepsCompleted, let actionsAttempted, let failedStep, let message, let waitRecords):
+            snapshot = nil
+            var result: Arguments = [
+                "ok": true,
+                "outcome": "unknown",
+                "code": "ACTION_OUTCOME_UNKNOWN",
+                "message": message,
+                "stepsCompleted": stepsCompleted,
+                "actionsAttempted": actionsAttempted,
+                "failedStep": failedStep,
+                "app": app.json,
+            ]
+            if !waitRecords.isEmpty { result["waitEvents"] = waitRecords.map(\.json) }
+            return result
 
-        // Emit initial companion events (`connected` + `observed` + `action_start` / `pointer_move`) for `emitCompanion: true` agents.
-        for plan in plans where plan.emitCompanion {
-            guard let state = presence.swarmAgents[plan.agentId] else { continue }
-            let id = fleetIdentity(for: state)
-            if !state.companionConnected {
-                _ = broadcaster.send(CompanionEventPayload(identity: id, event: .connected, app: companionApp, window: targetWin))
-                _ = broadcaster.send(CompanionEventPayload(identity: id, event: .observed, app: companionApp, window: targetWin))
-                presence.markSwarmCompanionConnected(agentId: plan.agentId)
-            }
-            switch plan.mode {
-            case .click, .ripple:
-                _ = broadcaster.send(CompanionEventPayload(
-                    identity: id,
-                    event: .actionStart,
-                    app: companionApp,
-                    window: targetWin,
-                    action: CompanionAction(kind: .click, point: CompanionPoint(cgPoint: plan.targetPoint))
-                ))
-            case .drag:
-                _ = broadcaster.send(CompanionEventPayload(
-                    identity: id,
-                    event: .actionStart,
-                    app: companionApp,
-                    window: targetWin,
-                    action: CompanionAction(
-                        kind: .drag,
-                        point: CompanionPoint(cgPoint: plan.startPoint),
-                        from: CompanionPoint(cgPoint: plan.startPoint),
-                        to: CompanionPoint(cgPoint: plan.targetPoint),
-                        progress: 0.0
-                    )
-                ))
-            case .glide:
-                _ = broadcaster.send(CompanionEventPayload(
-                    identity: id,
-                    event: .pointerMove,
-                    app: companionApp,
-                    window: targetWin,
-                    action: CompanionAction(kind: .click, point: CompanionPoint(cgPoint: plan.targetPoint))
-                ))
-            case .orbit, .dismiss:
-                break
-            }
-        }
-
-        let hasDeliveries = plans.contains(where: \.deliver)
-        let waitForCompletion = (args["waitForCompletion"] ?? args["wait_for_completion"]) as? Bool ?? hasDeliveries
-        var deliveredCount = 0
-
-        if hasDeliveries {
-            let began = ProcessInfo.processInfo.systemUptime
-            let sortedPlans = plans.sorted { $0.arrivalDelay < $1.arrivalDelay }
-            for plan in sortedPlans {
-                let remaining = (began + plan.arrivalDelay) - ProcessInfo.processInfo.systemUptime
-                if remaining > 0.004 {
-                    try await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000))
+        case .completed(let stepsCompleted, let actionsAttempted, let waitRecords):
+            var result: Arguments = [
+                "ok": true,
+                "stepsCompleted": stepsCompleted,
+                "actionsAttempted": actionsAttempted,
+                "app": app.json,
+            ]
+            if !waitRecords.isEmpty { result["waitEvents"] = waitRecords.map(\.json) }
+            let observeAfter = args["observeAfter"] as? Bool ?? true
+            if observeAfter {
+                let lastStepHadWait = steps.last?.until != nil || steps.last?.method == "wait"
+                if !lastStepHadWait && !lastStepSynchronous {
+                    try await Task.sleep(nanoseconds: 15_000_000)
                 }
-                try requireAllowed("swarm_dispatch")
-                if ownsDesktop { try desktop.requireContinuation() }
-
-                if plan.deliver {
-                    let acquired = try await acquireTargetLease(
+                let includeScreenshot = args["includeScreenshot"] as? Bool ?? false
+                do {
+                    try requireAllowed("get_app_state", screenshot: includeScreenshot)
+                    result["state"] = try await observeSettledState(
                         app: app,
-                        companionApp: companionApp,
-                        window: targetWin,
-                        method: plan.mode == .drag ? "drag" : "click",
-                        includeScreenshot: false
+                        args: args,
+                        includeScreenshot: includeScreenshot,
+                        scope: scope
                     )
-                    let pidLease = acquired.lease
-                    defer {
-                        presence.setWaitingTurn(false)
-                        pidLease.release()
-                    }
-                    if acquired.wasContended {
-                        presence.setWaitingTurn(false)
-                    }
-                    input.noteTurnAcquired(contended: acquired.wasContended)
-                    input.releaseFocus(unlessTarget: app.pid)
-                    focusGuard.protect(target: app.pid)
-
-                    if plan.mode == .drag {
-                        let agentId = plan.agentId
-                        let emitStep = plan.emitCompanion
-                        try await input.deliverSwarmDrag(
-                            from: plan.startPoint,
-                            to: plan.targetPoint,
-                            durationMs: plan.dragDurationMs,
-                            snapshot: current,
-                            onStep: { [weak self] stepPt, prog in
-                                guard let self else { return }
-                                self.presence.updateSwarmAgentLivePoint(agentId: agentId, point: stepPt, click: false)
-                                if emitStep, let st = self.presence.swarmAgents[agentId] {
-                                    _ = self.broadcaster.send(CompanionEventPayload(
-                                        identity: self.fleetIdentity(for: st),
-                                        event: .pointerMove,
-                                        app: companionApp,
-                                        window: targetWin,
-                                        action: CompanionAction(
-                                            kind: .drag,
-                                            point: CompanionPoint(cgPoint: stepPt),
-                                            from: CompanionPoint(cgPoint: plan.startPoint),
-                                            to: CompanionPoint(cgPoint: plan.targetPoint),
-                                            progress: prog
-                                        )
-                                    ))
-                                }
-                            }
-                        )
-                        deliveredCount += 1
-                    } else {
-                        presence.updateSwarmAgentLivePoint(agentId: plan.agentId, point: plan.targetPoint, click: true)
-                        try await input.deliverSwarmClick(at: plan.targetPoint, element: plan.element, snapshot: current)
-                        deliveredCount += 1
-                    }
-                }
-
-                if plan.emitCompanion, let st = presence.swarmAgents[plan.agentId] {
-                    let id = fleetIdentity(for: st)
-                    switch plan.mode {
-                    case .click, .ripple:
-                        _ = broadcaster.send(CompanionEventPayload(
-                            identity: id,
-                            event: .actionDone,
-                            app: companionApp,
-                            window: targetWin,
-                            action: CompanionAction(kind: .click, point: CompanionPoint(cgPoint: plan.targetPoint))
-                        ))
-                    case .drag:
-                        _ = broadcaster.send(CompanionEventPayload(
-                            identity: id,
-                            event: .actionDone,
-                            app: companionApp,
-                            window: targetWin,
-                            action: CompanionAction(
-                                kind: .drag,
-                                point: CompanionPoint(cgPoint: plan.targetPoint),
-                                from: CompanionPoint(cgPoint: plan.startPoint),
-                                to: CompanionPoint(cgPoint: plan.targetPoint),
-                                progress: 1.0
-                            )
-                        ))
-                    case .orbit, .glide, .dismiss:
-                        break
-                    }
+                } catch let error as OpenCUError {
+                    var errJSON: Arguments = ["code": error.code, "message": error.message]
+                    if let details = error.details { errJSON["data"] = details }
+                    result["observationError"] = errJSON
+                } catch {
+                    result["observationError"] = ["code": "ENGINE_ERROR", "message": error.localizedDescription]
                 }
             }
-            // Invalidate cached screenshot dimensions after real click/drag mutations while preserving window/AX state.
-            snapshot = WindowSnapshot(
-                app: current.app,
-                window: current.window,
-                bounds: current.bounds,
-                windowID: current.windowID,
-                elements: current.elements,
-                elementPaths: current.elementPaths,
-                elementTraits: current.elementTraits,
-                screenshotWidth: nil,
-                screenshotHeight: nil,
-                windowIsOpaque: current.windowIsOpaque
-            )
-        } else if waitForCompletion {
-            let maxWait = plans.map(\.arrivalDelay).max() ?? 0
-            if maxWait > 0.005 {
-                try await Task.sleep(nanoseconds: UInt64(maxWait * 1_000_000_000))
-                try requireAllowed("swarm_dispatch")
-            }
-            for plan in plans where plan.emitCompanion && (plan.mode == .click || plan.mode == .ripple || plan.mode == .drag) {
-                guard let st = presence.swarmAgents[plan.agentId] else { continue }
-                let id = fleetIdentity(for: st)
-                let doneAction = plan.mode == .drag
-                    ? CompanionAction(kind: .drag, point: CompanionPoint(cgPoint: plan.targetPoint),
-                                      from: CompanionPoint(cgPoint: plan.startPoint),
-                                      to: CompanionPoint(cgPoint: plan.targetPoint), progress: 1.0)
-                    : CompanionAction(kind: .click, point: CompanionPoint(cgPoint: plan.targetPoint))
-                _ = broadcaster.send(CompanionEventPayload(identity: id, event: .actionDone, app: companionApp, window: targetWin, action: doneAction))
-            }
-        } else {
-            // Non-blocking visual flight: emit deferred `action_done` when each companion cursor lands on target.
-            for plan in plans where plan.emitCompanion && (plan.mode == .click || plan.mode == .ripple || plan.mode == .drag) {
-                let delayNs = UInt64(max(0.02, plan.arrivalDelay) * 1_000_000_000)
-                let agentId = plan.agentId
-                let targetPt = plan.targetPoint
-                let startPt = plan.startPoint
-                let mode = plan.mode
-                Task { @MainActor [weak self] in
-                    try? await Task.sleep(nanoseconds: delayNs)
-                    guard let self, self.presence.state.connected,
-                          let st = self.presence.swarmAgents[agentId], st.companionConnected else { return }
-                    let doneAction = mode == .drag
-                        ? CompanionAction(kind: .drag, point: CompanionPoint(cgPoint: targetPt),
-                                          from: CompanionPoint(cgPoint: startPt),
-                                          to: CompanionPoint(cgPoint: targetPt), progress: 1.0)
-                        : CompanionAction(kind: .click, point: CompanionPoint(cgPoint: targetPt))
-                    _ = self.broadcaster.send(CompanionEventPayload(
-                        identity: self.fleetIdentity(for: st),
-                        event: .actionDone,
-                        app: companionApp,
-                        window: targetWin,
-                        action: doneAction
-                    ))
-                }
-            }
+            return result
         }
-
-        return [
-            "ok": true,
-            "activeCount": presence.swarmAgents.count,
-            "deliveredCount": deliveredCount,
-            "app": app.json,
-        ]
     }
 }
 
@@ -983,6 +730,7 @@ struct OpenCUMain {
         }
         if CommandLine.arguments.contains("--version") { print("opencu-engine 0.9.2"); return }
         let arguments = Array(CommandLine.arguments.dropFirst())
+        if arguments.first == "mcp" { exit(MCPServer.run(arguments: Array(arguments.dropFirst()))) }
         if arguments == ["serve"] { exit(WorkerLauncher.relay(mode: "serve")) }
         if arguments == ["--doctor"] { exit(WorkerLauncher.relay(mode: "doctor")) }
         let worker = arguments.count == 3 && arguments[0] == "worker" && ["serve", "doctor"].contains(arguments[1])
@@ -1013,7 +761,7 @@ struct OpenCUMain {
             return
         }
         guard worker && arguments[1] == "serve" else {
-            FileHandle.standardError.write(Data("Usage: opencu-engine serve | --doctor | --setup | --version\n".utf8))
+            FileHandle.standardError.write(Data("Usage: opencu-engine mcp | serve | --doctor | --setup | --version\n".utf8))
             return
         }
         let engine = Engine()
@@ -1025,7 +773,6 @@ struct OpenCUMain {
         // Run cleanup on the main actor, never inside a POSIX signal handler.
         // Signals stop accepting queued work; an in-flight action unwinds first.
         signal(SIGPIPE, SIG_IGN)
-        engine.startSession()
         var stopping = false
         var finishInput: (() -> Void)?
         var signalSources: [DispatchSourceSignal] = []
@@ -1072,7 +819,7 @@ struct OpenCUMain {
                 continue
             }
             let method = request["method"] as? String ?? ""
-            if ["agent_desktop_status", "agent_desktop_stop", "agent_desktop_cancel"].contains(method) {
+            if ["agent_desktop_status", "agent_desktop_stop", "agent_desktop_cancel", "cancel_request"].contains(method) {
                 let key = UUID()
                 controls[key] = Task { await respond(request, control: true); controls.removeValue(forKey: key) }
             } else {

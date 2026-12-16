@@ -40,7 +40,9 @@ lines.on('line',line=>{
  const explicit=results.shift();
  const reply=explicit ?? {result:q.method==='list_apps' ? [] : q.method==='get_app_state' || q.method==='activate_app' ? ${JSON.stringify(state)} : {ok:true}};
  const send=()=>process.stdout.write(JSON.stringify({id:q.id,...reply})+'\\n');
- if(q.method==='wait') setTimeout(send,q.params.ms); else send();
+ if(q.method==='wait') setTimeout(send,q.params.ms);
+ else if(q.method==='run_actions' && !explicit && q.params.actions?.every(a=>a.method==='wait')) setTimeout(send, q.params.actions.reduce((s,a)=>s+a.ms, 0));
+ else send();
 });
 `);
   await chmod(binary, 0o700);
@@ -58,7 +60,9 @@ lines.on('line',line=>{
 
 test('an arbitrary MCP client works with no account, turn metadata or official installation', async t => {
   const f = await fixture(t);
-  assert.equal((await f.tools()).tools.length, 14);
+  const listed = (await f.tools()).tools;
+  assert.equal(listed.length, process.platform === 'linux' ? 14 : 15);
+  assert.ok(listed.some(tool => tool.name === 'wait_for_change'));
   assert.equal(f.version(), '9.8.7-test', 'MCP version comes from the installed package.json');
   const result = await f.call('get_app_state', { app: 'Fixture' }, { 'example.test/caller': 'ordinary-client' });
   assert.equal(result.isError ?? false, false);
@@ -95,20 +99,32 @@ test('extended input and Unicode survive both standalone and batch transport', a
     { method: 'paste', format: 'text', text: '独立引擎\nUnicode ✓' },
   ] });
   const calls = await f.calls();
-  assert.deepEqual(calls.map(x => x.method), ['click', 'get_app_state', 'press_key', 'paste', 'get_app_state']);
-  assert.equal(calls[0].params.key, 'Shift');
-  assert.equal(calls[0].params.duration, 0.35);
-  assert.equal(calls[3].params.text, '独立引擎\nUnicode ✓');
+  if (process.platform === 'darwin') {
+    assert.deepEqual(calls.map(x => x.method), ['click', 'get_app_state', 'run_actions', 'get_app_state']);
+    assert.equal(calls[0].params.key, 'Shift');
+    assert.equal(calls[0].params.duration, 0.35);
+    assert.equal(calls[2].params.actions[0].method, 'press_key');
+    assert.equal(calls[2].params.actions[1].text, '独立引擎\nUnicode ✓');
+  } else {
+    assert.deepEqual(calls.map(x => x.method), ['click', 'get_app_state', 'press_key', 'paste', 'get_app_state']);
+    assert.equal(calls[0].params.key, 'Shift');
+    assert.equal(calls[0].params.duration, 0.35);
+    assert.equal(calls[3].params.text, '独立引擎\nUnicode ✓');
+  }
 });
 
 test('a failed action stops the batch and is never replayed', async t => {
-  const f = await fixture(t, [{ result: { ok: true } }, { error: { code: 'WINDOW_FOCUS_CHANGED', message: 'Window changed' } }]);
+  const isMac = process.platform === 'darwin';
+  const replies = isMac
+    ? [{ error: { code: 'WINDOW_FOCUS_CHANGED', message: 'Action 2 failed: Window changed. Earlier actions may have run.', data: { stepsCompleted: 1, failedStep: 2 } } }]
+    : [{ result: { ok: true } }, { error: { code: 'WINDOW_FOCUS_CHANGED', message: 'Window changed' } }];
+  const f = await fixture(t, replies);
   const result = await f.call('run_actions', { app: 'Fixture', actions: [
     { method: 'press_key', key: 'Tab' }, { method: 'paste', text: 'fixture', format: 'text' }, { method: 'press_key', key: 'Return' },
   ] });
   assert.equal(result.isError, true);
   assert.match(result.content[0].text, /^WINDOW_FOCUS_CHANGED: Action 2 failed.*Earlier actions may have run/);
-  assert.deepEqual((await f.calls()).map(x => x.method), ['press_key', 'paste']);
+  assert.deepEqual((await f.calls()).map(x => x.method), isMac ? ['run_actions'] : ['press_key', 'paste']);
 });
 
 const unknownAction = {
@@ -130,7 +146,11 @@ test('an unconfirmed AXPress is non-error and requires an explicit new observati
 });
 
 test('an unknown AX action stops a batch without retrying or sending later input', async t => {
-  const f = await fixture(t, [{ result: { ok: true } }, { result: unknownAction }]);
+  const isMac = process.platform === 'darwin';
+  const replies = isMac
+    ? [{ result: { ...unknownAction, code: 'ACTION_OUTCOME_UNKNOWN', stepsCompleted: 1, actionsAttempted: 2, failedStep: 2 } }]
+    : [{ result: { ok: true } }, { result: unknownAction }];
+  const f = await fixture(t, replies);
   const result = await f.call('run_actions', { app: 'Fixture', actions: [
     { method: 'press_key', key: 'Tab' },
     { method: 'perform_secondary_action', element_index: 1, action: 'AXConfirm' },
@@ -139,7 +159,7 @@ test('an unknown AX action stops a batch without retrying or sending later input
   assert.equal(result.isError ?? false, false);
   assert.equal(result.content[0].text, unknownAction.message);
   assert.equal(result._meta['opencu/actionsAttempted'], 2);
-  assert.deepEqual((await f.calls()).map(x => x.method), ['press_key', 'perform_secondary_action']);
+  assert.deepEqual((await f.calls()).map(x => x.method), isMac ? ['run_actions'] : ['press_key', 'perform_secondary_action']);
 });
 
 test('capture recovery retries observations without replaying completed input', async t => {
@@ -218,7 +238,7 @@ test('person stop preserves its code, halts the batch and never retries a screen
   }
   const text = await f.call('get_app_state', { app: 'Fixture' });
   assert.equal(text.isError ?? false, false);
-  assert.deepEqual((await f.calls()).map(x => x.method), ['press_key', 'get_app_state']);
+  assert.deepEqual((await f.calls()).map(x => x.method), [process.platform === 'darwin' ? 'run_actions' : 'press_key', 'get_app_state']);
 });
 
 
@@ -299,7 +319,7 @@ test('a timed-out action is never replayed; the same runtime restarts with fresh
   const starts = await f.starts();
   assert.equal(starts.length, 2);
   assert.throws(() => process.kill(starts[0], 0), { code: 'ESRCH' }, 'Old process exited before replacement');
-  assert.deepEqual((await f.calls()).map(q => q.method), ['get_app_state', 'click', 'get_app_state', 'click', 'get_app_state']);
+  assert.deepEqual((await f.calls()).map(q => q.method), ['get_app_state', process.platform === 'darwin' ? 'run_actions' : 'click', 'get_app_state', 'click', 'get_app_state']);
 });
 
 for (const code of ['USER_STOPPED', 'STOPPED_BY_PERSON']) {
@@ -417,7 +437,7 @@ test('wait sends only a native wait and final read, and rejects invalid ms befor
   const result = await f.call('run_actions', { app: 'Fixture', actions: [{ method: 'wait', ms: 80 }] });
   assert.ok(!result.isError);
   assert.ok(performance.now() - start >= 80);
-  assert.deepEqual((await f.calls()).map(q => q.method), ['wait', 'get_app_state']);
+  assert.deepEqual((await f.calls()).map(q => q.method), [process.platform === 'darwin' ? 'run_actions' : 'wait', 'get_app_state']);
   for (const ms of [0, -1, 15001, 1.5, '1', true, null]) {
     assert.ok((await f.call('run_actions', { app: 'Fixture', actions: [{ method: 'type_text', text: 'never' }, { method: 'wait', ms }] })).isError);
   }
@@ -441,13 +461,17 @@ for (const code of ['PERSON_ACTIVE', 'USER_STOPPED', 'STOPPED_BY_PERSON']) {
     const f = await fixture(t, [{ error: { code, message: 'Fixture person stop' } }]);
     const result = await f.call('run_actions', { app: 'Fixture', actions: [{ method: 'wait', ms: 1 }, { method: 'press_key', key: 'a' }] });
     assert.equal(result._meta['opencu/error'], code);
-    assert.deepEqual((await f.calls()).map(q => q.method), ['wait']);
+    assert.deepEqual((await f.calls()).map(q => q.method), [process.platform === 'darwin' ? 'run_actions' : 'wait']);
   });
   test(`${code} after wait still stops remaining input`, async t => {
-    const f = await fixture(t, [{ result: { ok: true } }, { error: { code, message: 'Fixture person stop' } }]);
+    const isMac = process.platform === 'darwin';
+    const replies = isMac
+      ? [{ error: { code, message: 'Fixture person stop', data: { stepsCompleted: 1, failedStep: 2 } } }]
+      : [{ result: { ok: true } }, { error: { code, message: 'Fixture person stop' } }];
+    const f = await fixture(t, replies);
     const result = await f.call('run_actions', { app: 'Fixture', actions: [{ method: 'wait', ms: 1 }, { method: 'press_key', key: 'a' }, { method: 'type_text', text: 'never' }] });
     assert.equal(result._meta['opencu/error'], code);
-    assert.deepEqual((await f.calls()).map(q => q.method), ['wait', 'press_key']);
+    assert.deepEqual((await f.calls()).map(q => q.method), isMac ? ['run_actions'] : ['wait', 'press_key']);
   });
 }
 
@@ -647,12 +671,95 @@ test('macOS: every input tool and batch retains scope for its final read', async
         { app: 'pid:123', scope: 9, ...(batch ? { actions: [action] } : args) });
       assert.ok(!result.isError, `${method}, batch=${batch}: ${JSON.stringify(result)}`);
       const calls = await f.calls();
-      assert.deepEqual(calls.map(c => c.method), ['get_app_state', method, 'get_app_state']);
-      assert.equal(calls[1].params.scope, undefined);
-      assert.equal(calls[1].params.element_index, action.element_index);
+      assert.deepEqual(calls.map(c => c.method), ['get_app_state', batch ? 'run_actions' : method, 'get_app_state']);
+      if (batch) {
+        assert.equal(calls[1].params.scope, 9);
+        assert.match(calls[1].params.scopeRequest, /^\d+$/);
+        assert.equal(calls[1].params.actions[0].element_index, action.element_index);
+      } else {
+        assert.equal(calls[1].params.scope, undefined);
+        assert.equal(calls[1].params.element_index, action.element_index);
+      }
       assert.equal(calls[2].params.app, 'pid:123');
       assert.equal(calls[2].params.scope, 9);
       assert.match(calls[2].params.scopeRequest, /^\d+$/);
     }
   }
+});
+
+test('lossless and region ROI options forward cleanly through get_app_state, run_actions, wait_for_change, and activate_app', async t => {
+  const f = await fixture(t, [
+    { result: state },
+    { result: { ok: true, stepsCompleted: 1, actionsAttempted: 1, app: state.app, state } },
+    { result: { matched: true, reason: 'text_appears', elapsedMs: 5, deltaSummary: 'ok', ...state } },
+    { result: state },
+  ], 'darwin');
+  const region = { x: 0.25, y: 0.25, width: 0.5, height: 0.5 };
+  assert.ok(!(await f.call('get_app_state', { app: 'Fixture', includeScreenshot: true, lossless: true, region })).isError);
+  assert.ok(!(await f.call('run_actions', { app: 'Fixture', includeScreenshot: true, region: { x: 10, y: 20, width: 200, height: 150 }, actions: [{ method: 'press_key', key: 'Tab' }] })).isError);
+  assert.ok(!(await f.call('wait_for_change', { app: 'Fixture', textAppears: ['OK'], includeScreenshot: true, lossless: true, region })).isError);
+  assert.ok(!(await f.call('activate_app', { app: 'Fixture', includeScreenshot: true, lossless: false })).isError);
+  for (const badRegion of [{ x: -1, y: 0, width: 10, height: 10 }, { x: 0, y: 0, width: 0, height: 10 }, { x: 0, y: 0, width: 10, height: 10, extra: 1 }]) {
+    assert.equal((await f.call('get_app_state', { app: 'Fixture', includeScreenshot: true, region: badRegion })).isError, true);
+  }
+  const calls = await f.calls();
+  assert.deepEqual(calls.map(c => c.method), ['get_app_state', 'run_actions', 'wait_for_change', 'activate_app']);
+  assert.equal(calls[0].params.lossless, true);
+  assert.deepEqual(calls[0].params.region, region);
+  assert.deepEqual(calls[1].params.region, { x: 10, y: 20, width: 200, height: 150 });
+  assert.equal(calls[1].params.lossless, undefined);
+  assert.equal(calls[2].params.lossless, true);
+  assert.deepEqual(calls[2].params.region, region);
+  assert.equal(calls[3].params.lossless, false);
+  assert.equal(calls[3].params.region, undefined);
+});
+
+test('macOS post-action pause eliminates the 100 ms sleep on synchronous AX actions while keeping non-macOS at 100 ms', async t => {
+  const mac = await fixture(t, [
+    { result: { ok: true, synchronous: true } }, { result: state },
+    { result: { ok: true, synchronous: true } }, { result: state },
+    { result: { ok: true, synchronous: true } }, { result: state },
+  ], 'darwin');
+  const macStart = performance.now();
+  for (let i = 0; i < 3; i++) {
+    const res = await mac.call('set_value', { app: 'Fixture', element_index: 2, value: `v${i}` });
+    assert.ok(!res.isError);
+  }
+  const macElapsed = performance.now() - macStart;
+  assert.ok(macElapsed < 220, `Expected 3 synchronous macOS actions without 3x100 ms sleeps, took ${macElapsed.toFixed(1)} ms`);
+
+  const win = await fixture(t, [
+    { result: { ok: true } }, { result: state },
+    { result: { ok: true } }, { result: state },
+  ], 'win32');
+  const winStart = performance.now();
+  for (let i = 0; i < 2; i++) {
+    const res = await win.call('click', { app: 'Fixture', element_index: 1 });
+    assert.ok(!res.isError);
+  }
+  const winElapsed = performance.now() - winStart;
+  assert.ok(winElapsed >= 180, `Expected non-macOS default 100 ms post-action pause (2 actions >= 180 ms), took ${winElapsed.toFixed(1)} ms`);
+});
+
+test('macOS MCP bootstrap instructions + tools/list stays <= 16384 B with all 15 tools and contracts intact', { skip: process.platform !== 'darwin' }, async t => {
+  const client = new Client({ name: 'schema-budget-test', version: '1' });
+  t.after(() => client.close());
+  const transport = new StdioClientTransport({ command: process.execPath, args: [path.join(root, 'src/server.mjs')], stderr: 'pipe' });
+  transport.stderr.resume();
+  await client.connect(transport);
+  const instructions = client.getInstructions() ?? '';
+  const tools = await client.listTools();
+  const totalBytes = Buffer.byteLength(instructions, 'utf8') + Buffer.byteLength(JSON.stringify(tools), 'utf8');
+  assert.equal(tools.tools.length, 15);
+  assert.ok(totalBytes <= 16384, `Expected macOS bootstrap <= 16384 B, got ${totalBytes} B`);
+  assert.doesNotMatch(instructions, /ValuePattern|X11|Physical Escape/, 'Windows/Linux-only prose omitted on macOS');
+  assert.match(instructions, /STOPPED_BY_PERSON/);
+  assert.match(instructions, /OPAQUE_FOCUS_STOLE/);
+  assert.match(instructions, /MACRO_DRIFT/);
+  assert.match(instructions, /agent_desktop/);
+  const getState = tools.tools.find(tool => tool.name === 'get_app_state');
+  assert.ok(getState.inputSchema.properties.lossless);
+  assert.ok(getState.inputSchema.properties.region);
+  const waitTool = tools.tools.find(tool => tool.name === 'wait_for_change');
+  assert.ok(waitTool && waitTool.inputSchema.properties.lossless && waitTool.inputSchema.properties.region);
 });

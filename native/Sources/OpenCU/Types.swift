@@ -26,9 +26,11 @@ struct TargetApp {
 
 /// A background-launched window may exist before the app publishes AXWindows.
 /// This is a diagnostic only: do not activate the app or send a shortcut here.
+/// Uses `.optionOnScreenOnly` so ordered-out closed NSWindows (with
+/// `isReleasedWhenClosed = false`) are not mistaken for open windows.
 func unexposedWindowHint(_ pid: pid_t) -> String? {
     guard axWindows(AXUIElementCreateApplication(pid)).isEmpty,
-          let windows = CGWindowListCopyWindowInfo(.optionAll, kCGNullWindowID) as? [[String: Any]],
+          let windows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]],
           windows.contains(where: {
               ($0[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid
                   && ($0[kCGWindowLayer as String] as? NSNumber)?.intValue == 0
@@ -46,15 +48,44 @@ struct WindowSnapshot {
     let elementTraits: [Int: ObservedElementTraits]
     let screenshotWidth: Int?
     let screenshotHeight: Int?
+    // Screen-space Quartz rect covered by the latest screenshot (full window bounds,
+    // or the exact cropped ROI rect when `region` was requested).
+    var screenshotBounds: CGRect? = nil
     // Scoping must not turn an opaque window's title-bar subtree into permission
     // for background pointer/keyboard input.
     var windowIsOpaque: Bool? = nil
+    // Only windows explicitly admitted on the owner-consented agent desktop may
+    // opt into guarded opaque background input.
+    var agentDesktopAdmitted: Bool = false
+    var elementSummaries: [Int: ObservedElementSummary] = [:]
+    var activeDialogs: [DialogSummary] = []
+
+    var coordinateBounds: CGRect { screenshotBounds ?? bounds }
 
     var isOpaque: Bool {
         windowIsOpaque ?? observedWindowIsOpaque(window: window.map(AXIdentity.init),
                                elements: elements.mapValues(AXIdentity.init),
                                paths: elementPaths.mapValues { $0.map(AXIdentity.init) },
                                traits: elementTraits)
+    }
+
+    func withoutScreenshot() -> WindowSnapshot {
+        WindowSnapshot(
+            app: app,
+            window: window,
+            bounds: bounds,
+            windowID: windowID,
+            elements: elements,
+            elementPaths: elementPaths,
+            elementTraits: elementTraits,
+            screenshotWidth: nil,
+            screenshotHeight: nil,
+            screenshotBounds: nil,
+            windowIsOpaque: windowIsOpaque,
+            agentDesktopAdmitted: agentDesktopAdmitted,
+            elementSummaries: elementSummaries,
+            activeDialogs: activeDialogs
+        )
     }
 }
 

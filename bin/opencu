@@ -59,6 +59,9 @@ case "${1:-mcp}" in
         ;;
     mcp)
         if [ "$#" -gt 0 ]; then shift; fi
+        if [ "$(uname -s)" = Darwin ] && [ "${OPENCU_USE_NODE:-0}" != 1 ]; then
+            exec "$engine" mcp "$@"
+        fi
         ;;
     *)
         printf '%s\n' "Unknown OpenCU command: $1. Use opencu --help." >&2

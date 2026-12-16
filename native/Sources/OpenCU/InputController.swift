@@ -4,13 +4,26 @@ import Darwin
 
 @MainActor
 final class InputController {
-    // Presence hooks stay independent of the input routing/focus implementation.
     var hub: AgentHub?
-    var pointerDelivered: ((CGPoint, WindowSnapshot, Bool) -> Void)?
-    var dragStepDelivered: ((CGPoint, CGPoint, CGPoint, Double, WindowSnapshot) -> Void)?
     var requirePointerAllowed: ((CGRect) throws -> Void)?
     var requireInputAllowed: (() throws -> Void)?
+    var onOpaqueFocusStolen: (() -> Void)?
+    private(set) var lastActionWasSynchronous = false
     private var backgroundFocus: BackgroundFocus?
+    let opaqueFocusLatch = OpaqueFocusStealLatch()
+
+    func isOpaqueFocusLatched(pid: pid_t) -> Bool {
+        opaqueFocusLatch.isLatched(pid: pid)
+    }
+
+    func cancelOpaqueFocusWatch() {
+        opaqueFocusLatch.cancelWatching()
+    }
+
+    private func handleOpaqueFocusTrip() {
+        releaseFocus()
+        onOpaqueFocusStolen?()
+    }
 
     func releaseFocus(unlessTarget pid: pid_t? = nil) {
         if let pid, backgroundFocus?.pid == pid { return }
@@ -22,143 +35,11 @@ final class InputController {
     }
 
     func noteTurnAcquired(contended: Bool) {
-        if contended || (hub?.activeAgents().count ?? 0) > 1 {
+        if contended {
             backgroundFocus?.markNeedsRefresh()
         }
     }
 
-    struct ActionVisualPreview {
-        let companion: CompanionAction?
-        let cursorPoint: CGPoint?
-        let selectionRect: CGRect?
-    }
-
-    private func usableElementRect(_ element: AXUIElement) -> CGRect? {
-        guard let bounds = axRect(element), !bounds.isEmpty, !bounds.isNull, !bounds.isInfinite,
-              bounds.minX.isFinite, bounds.minY.isFinite, bounds.width.isFinite, bounds.height.isFinite else {
-            return nil
-        }
-        return bounds.insetBy(dx: -2, dy: -2)
-    }
-
-    func resolveIndexedTarget(index: Int, snapshot: WindowSnapshot) throws -> (element: AXUIElement, point: CGPoint, selectionRect: CGRect?) {
-        let element = try indexedElement(["element_index": index], snapshot)
-        let location = try elementPoint(element)
-        return (element, location, usableElementRect(element))
-    }
-
-    /// Resolves a non-mutating hover target (by `element_index`, screenshot pixel coordinates, or window-local points).
-    func resolveHoverTarget(args: Arguments, snapshot: WindowSnapshot) throws -> (point: CGPoint, selectionRect: CGRect?) {
-        try requireAccessibility()
-        try Task.checkCancellation()
-        try validate(snapshot)
-        if args["element_index"] != nil {
-            let element = try indexedElement(args, snapshot)
-            let location = try elementPoint(element)
-            return (location, usableElementRect(element))
-        }
-        let rawX = try finiteNumber(args, "x")
-        let rawY = try finiteNumber(args, "y")
-        let location: CGPoint
-        if let width = snapshot.screenshotWidth, let height = snapshot.screenshotHeight, width > 0, height > 0 {
-            location = try point(args, snapshot)
-        } else if !snapshot.bounds.isEmpty {
-            let candidateLocal = CGPoint(x: snapshot.bounds.minX + rawX, y: snapshot.bounds.minY + rawY)
-            let candidateScreen = CGPoint(x: rawX, y: rawY)
-            if rawX >= 0, rawY >= 0, rawX <= snapshot.bounds.width, rawY <= snapshot.bounds.height {
-                location = candidateLocal
-            } else if snapshot.bounds.contains(candidateScreen) {
-                location = candidateScreen
-            } else {
-                throw OpenCUError("INVALID_COORDINATE", "Hover coordinates must lie inside the observed window bounds")
-            }
-        } else {
-            throw OpenCUError("NO_ACCESSIBLE_WINDOW", "Hover coordinates require an observed window")
-        }
-        var customRect: CGRect?
-        if let w = try? finiteNumber(args, "width"), let h = try? finiteNumber(args, "height"), w > 0, h > 0 {
-            customRect = CGRect(x: location.x - w / 2, y: location.y - h / 2, width: w, height: h)
-        }
-        return (location, customRect)
-    }
-
-    /// Computes privacy-safe companion geometry, target cursor destination, and optional element/drag wireframe box
-    /// BEFORE acquiring `pid-<pid>.lock`, without reading any user text, key or value.
-    func previewActionVisuals(method: String, args: Arguments, snapshot: WindowSnapshot) -> ActionVisualPreview {
-        func previewScreenPoint(xKey: String, yKey: String) -> CGPoint? {
-            guard let width = snapshot.screenshotWidth, let height = snapshot.screenshotHeight, width > 0, height > 0,
-                  let px = try? finiteNumber(args, xKey), let py = try? finiteNumber(args, yKey),
-                  px >= 0, py >= 0, px < Double(width), py < Double(height) else {
-                return nil
-            }
-            return CursorMotion.screenPoint(pixel: CGPoint(x: px, y: py),
-                                            pixels: CGSize(width: width, height: height),
-                                            bounds: snapshot.bounds)
-        }
-        func previewElementInfo() -> (point: CGPoint?, rect: CGRect?) {
-            guard let rawIndex = try? finiteNumber(args, "element_index"),
-                  rawIndex.rounded(.towardZero) == rawIndex, rawIndex >= 0, rawIndex < Double(Int.max),
-                  let element = snapshot.elements[Int(rawIndex)] else {
-                return (nil, nil)
-            }
-            return (try? elementPoint(element), usableElementRect(element))
-        }
-        guard let kind = CompanionActionKind(method: method) else {
-            return ActionVisualPreview(companion: nil, cursorPoint: nil, selectionRect: nil)
-        }
-        switch kind {
-        case .drag:
-            let start = previewScreenPoint(xKey: "from_x", yKey: "from_y")
-            let end = previewScreenPoint(xKey: "to_x", yKey: "to_y")
-            let dragBox: CGRect?
-            if let start, let end {
-                dragBox = CGRect(
-                    x: min(start.x, end.x),
-                    y: min(start.y, end.y),
-                    width: max(12, abs(end.x - start.x)),
-                    height: max(12, abs(end.y - start.y))
-                ).insetBy(dx: -6, dy: -6)
-            } else {
-                dragBox = nil
-            }
-            let action = CompanionAction(
-                kind: .drag,
-                point: CompanionPoint(cgPoint: start),
-                from: CompanionPoint(cgPoint: start),
-                to: CompanionPoint(cgPoint: end),
-                progress: 0.0
-            )
-            return ActionVisualPreview(companion: action, cursorPoint: start, selectionRect: dragBox)
-        case .click, .scroll:
-            let info = previewElementInfo()
-            let pt = info.point ?? previewScreenPoint(xKey: "x", yKey: "y")
-            let action = CompanionAction(kind: kind, point: CompanionPoint(cgPoint: pt))
-            return ActionVisualPreview(companion: action, cursorPoint: pt, selectionRect: info.rect)
-        case .setValue, .selectText, .performSecondaryAction:
-            let info = previewElementInfo()
-            let action = CompanionAction(kind: kind, point: CompanionPoint(cgPoint: info.point))
-            return ActionVisualPreview(companion: action, cursorPoint: info.point, selectionRect: info.rect)
-        case .typeText, .paste, .pressKey:
-            let appElement = AXUIElementCreateApplication(snapshot.app.pid)
-            var focusedPoint: CGPoint?
-            var focusedRect: CGRect?
-            if let focused = axElement(appElement, kAXFocusedUIElementAttribute),
-               let pt = try? elementPoint(focused),
-               snapshot.bounds.isEmpty || snapshot.bounds.insetBy(dx: -8, dy: -8).contains(pt) {
-                focusedPoint = pt
-                focusedRect = usableElementRect(focused)
-            }
-            let action = CompanionAction(kind: kind, point: CompanionPoint(cgPoint: focusedPoint))
-            return ActionVisualPreview(companion: action, cursorPoint: focusedPoint, selectionRect: focusedRect)
-        case .activateApp:
-            return ActionVisualPreview(companion: CompanionAction(kind: .activateApp), cursorPoint: nil, selectionRect: nil)
-        }
-    }
-
-    /// Computes privacy-safe companion geometry for an upcoming action without reading any user text, key or value.
-    func previewCompanionAction(method: String, args: Arguments, snapshot: WindowSnapshot) -> CompanionAction? {
-        previewActionVisuals(method: method, args: args, snapshot: snapshot).companion
-    }
     private var mouseEventNumber = 0
     private typealias SetWindowLocation = @convention(c) (CGEvent, CGPoint) -> Void
     private static let coreGraphicsHandle = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", RTLD_LAZY | RTLD_LOCAL)
@@ -195,6 +76,7 @@ final class InputController {
     }
 
     func perform(method: String, args: Arguments, snapshot: WindowSnapshot) async throws -> MenuEffect {
+        lastActionWasSynchronous = false
         try requireAccessibility()
         try Task.checkCancellation()
         try validate(snapshot)
@@ -203,22 +85,34 @@ final class InputController {
         case "drag": try await drag(args, snapshot)
         case "press_key":
             try validateKeyboardDelivery(snapshot)
-            try await prepareFocus(snapshot)
             let chord = try OpenCUKeyChord.parse(requiredString(args, "key", allowEmpty: true))
-            try await send(chord, duration: duration(args), snapshot: snapshot)
+            let holdDuration = try duration(args)
+            try await opaqueFocusLatch.guardOpaqueAction(snapshot: snapshot, onTrip: { self.handleOpaqueFocusTrip() }) {
+                try await self.prepareFocus(snapshot)
+                try await self.send(chord, duration: holdDuration, snapshot: snapshot)
+            }
         case "type_text":
             try requireTextWindow(snapshot)
             try validateKeyboardDelivery(snapshot)
-            try await prepareFocus(snapshot)
-            try await typeText(requiredString(args, "text", allowEmpty: true), snapshot)
+            let text = try requiredString(args, "text", allowEmpty: true)
+            try await opaqueFocusLatch.guardOpaqueAction(snapshot: snapshot, onTrip: { self.handleOpaqueFocusTrip() }) {
+                try await self.prepareFocus(snapshot)
+                try await self.typeText(text, snapshot)
+            }
         case "paste":
             try requireTextWindow(snapshot)
             try validateKeyboardDelivery(snapshot)
-            try await prepareFocus(snapshot)
-            try await paste(args, snapshot)
+            try await opaqueFocusLatch.guardOpaqueAction(snapshot: snapshot, settleNanoseconds: 40_000_000, onTrip: { self.handleOpaqueFocusTrip() }) {
+                try await self.prepareFocus(snapshot)
+                try await self.paste(args, snapshot)
+            }
         case "scroll": try await scroll(args, snapshot)
-        case "set_value": try setValue(args, snapshot)
-        case "select_text": try selectText(args, snapshot)
+        case "set_value":
+            try setValue(args, snapshot)
+            lastActionWasSynchronous = true
+        case "select_text":
+            try selectText(args, snapshot)
+            lastActionWasSynchronous = true
         case "perform_secondary_action":
             let element = try indexedElement(args, snapshot)
             let requested = try requiredString(args, "action")
@@ -226,7 +120,9 @@ final class InputController {
                 throw OpenCUError("UNSUPPORTED_ACTION", "The element does not expose \(requested); read the current state for its available actions")
             }
             if inFilePanel(element, snapshot) { releaseFocus() }
-            return try await perform(action, on: element)
+            let effect = try await perform(action, on: element)
+            lastActionWasSynchronous = !effect.requiresObservation
+            return effect
         default: throw OpenCUError("UNKNOWN_METHOD", "Unknown input method: \(method)")
         }
         return .none
@@ -282,8 +178,17 @@ final class InputController {
         try validateBackgroundDelivery(snapshot)
     }
 
-    static func requireBackgroundDelivery(isFrontmost: Bool, unsupportedWindow: Bool) throws {
-        if !isFrontmost && unsupportedWindow {
+    static func requireBackgroundDelivery(
+        isFrontmost: Bool,
+        unsupportedWindow: Bool,
+        agentDesktopAdmitted: Bool = false,
+        focusStealLatched: Bool = false
+    ) throws {
+        guard !isFrontmost && unsupportedWindow else { return }
+        if focusStealLatched {
+            throw OpaqueFocusStealState.latchedError(alreadyLatched: true)
+        }
+        if !agentDesktopAdmitted {
             throw OpenCUError("BACKGROUND_INPUT_UNSUPPORTED", "This window exposes only title-bar decorations. The engine cannot verify where background pointer or keyboard input lands. Use activate_app explicitly, then read the app state before input. No input was sent.")
         }
     }
@@ -294,7 +199,9 @@ final class InputController {
         // identities failed to classify the measured Blender window.
         guard !snapshot.app.isFrontmost, snapshot.window != nil else { return }
         try Self.requireBackgroundDelivery(isFrontmost: false,
-                                            unsupportedWindow: snapshot.isOpaque)
+                                            unsupportedWindow: snapshot.isOpaque,
+                                            agentDesktopAdmitted: snapshot.agentDesktopAdmitted,
+                                            focusStealLatched: opaqueFocusLatch.isLatched(pid: snapshot.app.pid))
     }
 
     // On macOS 26 a remote file panel's AX proxy can report the host PID. The
@@ -402,8 +309,46 @@ final class InputController {
             releaseFocus()
             backgroundFocus = try BackgroundFocus(snapshot: snapshot)
         }
-        if backgroundFocus?.refresh() == true { try await pause(0.025) }
+        // Opaque / Qt 6 windows require active synthetic key focus to bypass
+        // `-[QNSView acceptsFirstMouse:]` real-cursor checks.
+        let isOpaqueBackground = snapshot.isOpaque && !snapshot.app.isFrontmost
+        if isOpaqueBackground && backgroundFocus?.isSynthetic != true {
+            backgroundFocus?.markNeedsRefresh()
+        }
+        if backgroundFocus?.refresh() == true {
+            try await pause(0.025)
+            if isOpaqueBackground {
+                try await primeOpaqueKeyWindow(snapshot)
+            }
+        }
+        if isOpaqueBackground {
+            try opaqueFocusLatch.checkActiveTrip(onTrip: { self.handleOpaqueFocusTrip() })
+        }
         try validate(snapshot)
+    }
+
+    /// On macOS 26, synthetic app activation (`type 13/1` + `type 21/0x8000`) sets `NSApp.isActive`
+    /// without promoting a background `NSWindow` to `isKeyWindow`, causing the first real click on
+    /// Qt 6 (`-[QNSView acceptsFirstMouse:]`) to fall back to real `NSEvent.mouseLocation` and drop.
+    /// A paired off-bounds `(-10, -10)` click targeted solely at the window's PID/windowID promotes
+    /// `NSWindow.isKeyWindow` while `hitTest:` returns `nil` (zero views clicked).
+    private func primeOpaqueKeyWindow(_ snapshot: WindowSnapshot) async throws {
+        guard let window = try? mouseWindow(snapshot) else { return }
+        let source = try eventSource()
+        let offBounds = CGPoint(x: window.bounds.minX - 10, y: window.bounds.minY - 10)
+        let down = try mouseEvent(.leftMouseDown, at: offBounds, button: .left, source: source, window: window)
+        let up = try mouseEvent(.leftMouseUp, at: offBounds, button: .left, source: source, window: window)
+        down.setIntegerValueField(.mouseEventClickState, value: 1)
+        up.setIntegerValueField(.mouseEventClickState, value: 1)
+        down.postToPid(snapshot.app.pid)
+        do {
+            defer {
+                up.timestamp = DispatchTime.now().uptimeNanoseconds
+                up.postToPid(snapshot.app.pid)
+            }
+            try await pause(0.015)
+        }
+        try await pause(0.025)
     }
 
     private func prepareAXFocus(_ snapshot: WindowSnapshot, element: AXUIElement? = nil) async throws {
@@ -467,8 +412,8 @@ final class InputController {
         guard pixelX >= 0, pixelY >= 0, pixelX < Double(width), pixelY < Double(height) else {
             throw OpenCUError("INVALID_COORDINATE", "Coordinates must be inside the \(width)×\(height) screenshot")
         }
-        return CursorMotion.screenPoint(pixel: CGPoint(x: pixelX, y: pixelY),
-                                        pixels: CGSize(width: width, height: height), bounds: snapshot.bounds)
+        return ScreenGeometry.screenPoint(pixel: CGPoint(x: pixelX, y: pixelY),
+                                          pixels: CGSize(width: width, height: height), bounds: snapshot.coordinateBounds)
     }
 
     private func sameBounds(_ first: CGRect, _ second: CGRect) -> Bool {
@@ -520,9 +465,8 @@ final class InputController {
             // retain key-window activation so AppKit validates window commands.
             try await prepareAXFocus(snapshot, element: element)
             _ = try indexedElement(args, snapshot)
-            let location = try? elementPoint(element)
             let effect = try await perform(kAXPressAction, on: element)
-            if let location { pointerDelivered?(location, snapshot, true) }
+            lastActionWasSynchronous = !effect.requiresObservation
             return effect
         }
         if let element, button == .left,
@@ -538,7 +482,7 @@ final class InputController {
                    count == 1, chord == nil, args["duration"] == nil {
                     // Remote panel text controls accept AX focus. Never send a
                     // pointer event to the host window at a remote control's point.
-                    if let location = try? elementPoint(element) { pointerDelivered?(location, snapshot, true) }
+                    lastActionWasSynchronous = true
                     return .none
                 }
             }
@@ -551,31 +495,33 @@ final class InputController {
         }
         let location = try coordinate ?? elementPoint(element!)
         try validatePointerDelivery(snapshot, from: location, to: location, coordinateInput: coordinate != nil)
+        try validateBackgroundDelivery(snapshot)
         let window = try mouseWindow(snapshot)
-        try await preparePointerFocus(snapshot, from: location, to: location, coordinateInput: coordinate != nil)
-        let source = try eventSource()
-        let held = try holdChord(chord, source: source, pid: snapshot.app.pid)
-        defer { held.release() }
-        for number in 1...Int(count) {
-            try Task.checkCancellation()
-            try validate(snapshot)
-            if coordinate != nil { _ = try point(args, snapshot) }
-            let down = try mouseEvent(button == .left ? .leftMouseDown : button == .right ? .rightMouseDown : .otherMouseDown,
-                                      at: location, button: button, source: source, window: window, flags: held.flags)
-            let up = try mouseEvent(button == .left ? .leftMouseUp : button == .right ? .rightMouseUp : .otherMouseUp,
-                                    at: location, button: button, source: source, window: window, flags: held.flags)
-            down.setIntegerValueField(.mouseEventClickState, value: Int64(number))
-            up.setIntegerValueField(.mouseEventClickState, value: Int64(number))
-            down.postToPid(snapshot.app.pid)
-            pointerDelivered?(location, snapshot, true)
-            do {
-                defer {
-                    up.timestamp = DispatchTime.now().uptimeNanoseconds
-                    up.postToPid(snapshot.app.pid)
+        try await opaqueFocusLatch.guardOpaqueAction(snapshot: snapshot, onTrip: { self.handleOpaqueFocusTrip() }) {
+            try await self.preparePointerFocus(snapshot, from: location, to: location, coordinateInput: coordinate != nil)
+            let source = try self.eventSource()
+            let held = try self.holdChord(chord, source: source, pid: snapshot.app.pid)
+            defer { held.release() }
+            for number in 1...Int(count) {
+                try Task.checkCancellation()
+                try self.validate(snapshot)
+                if coordinate != nil { _ = try self.point(args, snapshot) }
+                let down = try self.mouseEvent(button == .left ? .leftMouseDown : button == .right ? .rightMouseDown : .otherMouseDown,
+                                               at: location, button: button, source: source, window: window, flags: held.flags)
+                let up = try self.mouseEvent(button == .left ? .leftMouseUp : button == .right ? .rightMouseUp : .otherMouseUp,
+                                             at: location, button: button, source: source, window: window, flags: held.flags)
+                down.setIntegerValueField(.mouseEventClickState, value: Int64(number))
+                up.setIntegerValueField(.mouseEventClickState, value: Int64(number))
+                down.postToPid(snapshot.app.pid)
+                do {
+                    defer {
+                        up.timestamp = DispatchTime.now().uptimeNanoseconds
+                        up.postToPid(snapshot.app.pid)
+                    }
+                    try await self.pause(hold)
                 }
-                try await pause(hold)
+                if number < Int(count) { try await self.pause(0.05) }
             }
-            if number < Int(count) { try await pause(0.05) }
         }
         return .none
     }
@@ -650,149 +596,60 @@ final class InputController {
         let end = try point(args, snapshot, x: "to_x", y: "to_y")
         let durationMs = try customDurationMs(args)
         try validatePointerDelivery(snapshot, from: start, to: end, coordinateInput: true)
+        try validateBackgroundDelivery(snapshot)
         let window = try mouseWindow(snapshot)
-        try await preparePointerFocus(snapshot, from: start, to: end, coordinateInput: true)
-        let source = try eventSource()
-        let down = try mouseEvent(.leftMouseDown, at: start, button: .left, source: source, window: window)
-        var up = try mouseEvent(.leftMouseUp, at: start, button: .left, source: source, window: window)
-        try Task.checkCancellation()
-        down.postToPid(snapshot.app.pid)
-        pointerDelivered?(start, snapshot, true)
-        defer {
-            up.timestamp = DispatchTime.now().uptimeNanoseconds
-            up.postToPid(snapshot.app.pid)
-        }
-        if let durationMs {
-            let totalSeconds = durationMs / 1000.0
-            let steps = max(8, Int((durationMs / 16.0).rounded()))
-            let began = ProcessInfo.processInfo.systemUptime
-            for step in 1...steps {
-                try Task.checkCancellation()
-                try validate(snapshot)
-                _ = try point(args, snapshot, x: "from_x", y: "from_y")
-                let rawFraction = Double(step) / Double(steps)
-                let fraction = Self.smoothDragProgress(rawFraction)
-                let location = CGPoint(
-                    x: start.x + (end.x - start.x) * fraction,
-                    y: start.y + (end.y - start.y) * fraction
-                )
-                let move = try mouseEvent(.leftMouseDragged, at: location, button: .left, source: source, window: window)
-                up = try mouseEvent(.leftMouseUp, at: location, button: .left, source: source, window: window)
-                move.postToPid(snapshot.app.pid)
-                pointerDelivered?(location, snapshot, false)
-                dragStepDelivered?(location, start, end, fraction, snapshot)
-                if step < steps {
-                    let deadline = began + totalSeconds * rawFraction
-                    let remaining = deadline - ProcessInfo.processInfo.systemUptime
-                    if remaining > 0.002 {
-                        try await pause(remaining)
-                    } else {
-                        try await pause(0.002)
-                    }
-                } else {
-                    try await pause(0.012)
-                }
-            }
-            return
-        }
-        for step in 1...20 {
+        try await opaqueFocusLatch.guardOpaqueAction(snapshot: snapshot, onTrip: { self.handleOpaqueFocusTrip() }) {
+            try await self.preparePointerFocus(snapshot, from: start, to: end, coordinateInput: true)
+            let source = try self.eventSource()
+            let down = try self.mouseEvent(.leftMouseDown, at: start, button: .left, source: source, window: window)
+            var up = try self.mouseEvent(.leftMouseUp, at: start, button: .left, source: source, window: window)
             try Task.checkCancellation()
-            try validate(snapshot)
-            _ = try point(args, snapshot, x: "from_x", y: "from_y")
-            let fraction = Double(step) / 20
-            let location = CGPoint(x: start.x + (end.x - start.x) * fraction, y: start.y + (end.y - start.y) * fraction)
-            let move = try mouseEvent(.leftMouseDragged, at: location, button: .left, source: source, window: window)
-            up = try mouseEvent(.leftMouseUp, at: location, button: .left, source: source, window: window)
-            move.postToPid(snapshot.app.pid)
-            pointerDelivered?(location, snapshot, false)
-            dragStepDelivered?(location, start, end, fraction, snapshot)
-            try await pause(0.015)
-        }
-    }
-
-    /// Delivers a real non-activating click on behalf of a `swarm_dispatch` fleet agent without
-    /// hijacking the host worker's primary `PresenceController` cursor.
-    func deliverSwarmClick(at location: CGPoint, element: AXUIElement? = nil, snapshot: WindowSnapshot) async throws {
-        try requireAccessibility()
-        try Task.checkCancellation()
-        if let element, (try? actionNames(element).contains(kAXPressAction)) == true {
-            try await prepareAXFocus(snapshot, element: element)
-            try validateLiveElement(element)
-            _ = try await perform(kAXPressAction, on: element)
-            return
-        }
-        guard !snapshot.bounds.isEmpty, snapshot.bounds.contains(location) else {
-            throw OpenCUError("INVALID_COORDINATE", "Swarm click coordinates must lie inside the observed window bounds")
-        }
-        try validatePointerDelivery(snapshot, from: location, to: location, coordinateInput: false)
-        let window = try mouseWindow(snapshot)
-        try await preparePointerFocus(snapshot, from: location, to: location, coordinateInput: false)
-        let source = try eventSource()
-        let down = try mouseEvent(.leftMouseDown, at: location, button: .left, source: source, window: window)
-        let up = try mouseEvent(.leftMouseUp, at: location, button: .left, source: source, window: window)
-        down.setIntegerValueField(.mouseEventClickState, value: 1)
-        up.setIntegerValueField(.mouseEventClickState, value: 1)
-        try Task.checkCancellation()
-        try validate(snapshot)
-        down.postToPid(snapshot.app.pid)
-        do {
+            down.postToPid(snapshot.app.pid)
             defer {
                 up.timestamp = DispatchTime.now().uptimeNanoseconds
                 up.postToPid(snapshot.app.pid)
             }
-            try await pause(0.022)
-        }
-    }
-
-    /// Delivers a real non-activating 60Hz smooth drag on behalf of a `swarm_dispatch` fleet agent.
-    func deliverSwarmDrag(
-        from start: CGPoint,
-        to end: CGPoint,
-        durationMs: Double,
-        snapshot: WindowSnapshot,
-        onStep: @MainActor (CGPoint, Double) -> Void
-    ) async throws {
-        try requireAccessibility()
-        try Task.checkCancellation()
-        guard !snapshot.bounds.isEmpty, snapshot.bounds.contains(start), snapshot.bounds.contains(end) else {
-            throw OpenCUError("INVALID_COORDINATE", "Swarm drag coordinates must lie inside the observed window bounds")
-        }
-        let clampedMs = min(5000.0, max(120.0, durationMs))
-        let totalSeconds = clampedMs / 1000.0
-        let steps = max(8, Int((clampedMs / 16.0).rounded()))
-        try validatePointerDelivery(snapshot, from: start, to: end, coordinateInput: false)
-        let window = try mouseWindow(snapshot)
-        try await preparePointerFocus(snapshot, from: start, to: end, coordinateInput: false)
-        let source = try eventSource()
-        let down = try mouseEvent(.leftMouseDown, at: start, button: .left, source: source, window: window)
-        var up = try mouseEvent(.leftMouseUp, at: start, button: .left, source: source, window: window)
-        try Task.checkCancellation()
-        down.postToPid(snapshot.app.pid)
-        onStep(start, 0)
-        defer {
-            up.timestamp = DispatchTime.now().uptimeNanoseconds
-            up.postToPid(snapshot.app.pid)
-        }
-        let began = ProcessInfo.processInfo.systemUptime
-        for step in 1...steps {
-            try Task.checkCancellation()
-            try validate(snapshot)
-            let rawFraction = Double(step) / Double(steps)
-            let fraction = Self.smoothDragProgress(rawFraction)
-            let location = CGPoint(
-                x: start.x + (end.x - start.x) * fraction,
-                y: start.y + (end.y - start.y) * fraction
-            )
-            let move = try mouseEvent(.leftMouseDragged, at: location, button: .left, source: source, window: window)
-            up = try mouseEvent(.leftMouseUp, at: location, button: .left, source: source, window: window)
-            move.postToPid(snapshot.app.pid)
-            onStep(location, fraction)
-            if step < steps {
-                let deadline = began + totalSeconds * rawFraction
-                let remaining = deadline - ProcessInfo.processInfo.systemUptime
-                try await pause(max(0.002, remaining))
-            } else {
-                try await pause(0.012)
+            if let durationMs {
+                let totalSeconds = durationMs / 1000.0
+                let steps = max(8, Int((durationMs / 16.0).rounded()))
+                let began = ProcessInfo.processInfo.systemUptime
+                for step in 1...steps {
+                    try Task.checkCancellation()
+                    try self.validate(snapshot)
+                    _ = try self.point(args, snapshot, x: "from_x", y: "from_y")
+                    let rawFraction = Double(step) / Double(steps)
+                    let fraction = Self.smoothDragProgress(rawFraction)
+                    let location = CGPoint(
+                        x: start.x + (end.x - start.x) * fraction,
+                        y: start.y + (end.y - start.y) * fraction
+                    )
+                    let move = try self.mouseEvent(.leftMouseDragged, at: location, button: .left, source: source, window: window)
+                    up = try self.mouseEvent(.leftMouseUp, at: location, button: .left, source: source, window: window)
+                    move.postToPid(snapshot.app.pid)
+                    if step < steps {
+                        let deadline = began + totalSeconds * rawFraction
+                        let remaining = deadline - ProcessInfo.processInfo.systemUptime
+                        if remaining > 0.002 {
+                            try await self.pause(remaining)
+                        } else {
+                            try await self.pause(0.002)
+                        }
+                    } else {
+                        try await self.pause(0.012)
+                    }
+                }
+                return
+            }
+            for step in 1...20 {
+                try Task.checkCancellation()
+                try self.validate(snapshot)
+                _ = try self.point(args, snapshot, x: "from_x", y: "from_y")
+                let fraction = Double(step) / 20
+                let location = CGPoint(x: start.x + (end.x - start.x) * fraction, y: start.y + (end.y - start.y) * fraction)
+                let move = try self.mouseEvent(.leftMouseDragged, at: location, button: .left, source: source, window: window)
+                up = try self.mouseEvent(.leftMouseUp, at: location, button: .left, source: source, window: window)
+                move.postToPid(snapshot.app.pid)
+                try await self.pause(0.015)
             }
         }
     }
@@ -821,27 +678,29 @@ final class InputController {
         let positive = ["up", "left", "u", "l"].contains(direction)
         let delta = Int32(max(1, distance.rounded())) * (positive ? 1 : -1)
         try validatePointerDelivery(snapshot, from: location, to: location, coordinateInput: coordinate != nil)
+        try validateBackgroundDelivery(snapshot)
         let window = try mouseWindow(snapshot)
-        try await preparePointerFocus(snapshot, from: location, to: location, coordinateInput: coordinate != nil)
-        let source = try eventSource()
-        guard let wheel = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2,
-                                  wheel1: horizontal ? 0 : delta, wheel2: horizontal ? delta : 0, wheel3: 0) else {
-            throw OpenCUError("EVENT_CREATION_FAILED", "Could not create a scroll event")
+        try await opaqueFocusLatch.guardOpaqueAction(snapshot: snapshot, onTrip: { self.handleOpaqueFocusTrip() }) {
+            try await self.preparePointerFocus(snapshot, from: location, to: location, coordinateInput: coordinate != nil)
+            let source = try self.eventSource()
+            guard let wheel = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2,
+                                      wheel1: horizontal ? 0 : delta, wheel2: horizontal ? delta : 0, wheel3: 0) else {
+                throw OpenCUError("EVENT_CREATION_FAILED", "Could not create a scroll event")
+            }
+            let hover = try self.mouseEvent(.mouseMoved, at: location, button: .left, source: source, window: window)
+            let event = try self.mouseEvent(.mouseMoved, at: location, button: .left, source: source, window: window)
+            event.type = .scrollWheel
+            // Keep the AppKit factory's window association and window-local point,
+            // while obtaining the scroll encoding from the public CGEvent factory.
+            let fields: [CGEventField] = [.scrollWheelEventDeltaAxis1, .scrollWheelEventDeltaAxis2, .scrollWheelEventDeltaAxis3,
+                                         .scrollWheelEventFixedPtDeltaAxis1, .scrollWheelEventFixedPtDeltaAxis2, .scrollWheelEventFixedPtDeltaAxis3,
+                                         .scrollWheelEventPointDeltaAxis1, .scrollWheelEventPointDeltaAxis2, .scrollWheelEventPointDeltaAxis3,
+                                         .scrollWheelEventIsContinuous, .scrollWheelEventScrollPhase, .scrollWheelEventMomentumPhase]
+            for field in fields { event.setIntegerValueField(field, value: wheel.getIntegerValueField(field)) }
+            try Task.checkCancellation()
+            hover.postToPid(snapshot.app.pid)
+            event.postToPid(snapshot.app.pid)
         }
-        let hover = try mouseEvent(.mouseMoved, at: location, button: .left, source: source, window: window)
-        let event = try mouseEvent(.mouseMoved, at: location, button: .left, source: source, window: window)
-        event.type = .scrollWheel
-        // Keep the AppKit factory's window association and window-local point,
-        // while obtaining the scroll encoding from the public CGEvent factory.
-        let fields: [CGEventField] = [.scrollWheelEventDeltaAxis1, .scrollWheelEventDeltaAxis2, .scrollWheelEventDeltaAxis3,
-                                     .scrollWheelEventFixedPtDeltaAxis1, .scrollWheelEventFixedPtDeltaAxis2, .scrollWheelEventFixedPtDeltaAxis3,
-                                     .scrollWheelEventPointDeltaAxis1, .scrollWheelEventPointDeltaAxis2, .scrollWheelEventPointDeltaAxis3,
-                                     .scrollWheelEventIsContinuous, .scrollWheelEventScrollPhase, .scrollWheelEventMomentumPhase]
-        for field in fields { event.setIntegerValueField(field, value: wheel.getIntegerValueField(field)) }
-        try Task.checkCancellation()
-        hover.postToPid(snapshot.app.pid)
-        event.postToPid(snapshot.app.pid)
-        pointerDelivered?(location, snapshot, false)
     }
 
     private func setValue(_ args: Arguments, _ snapshot: WindowSnapshot) throws {
@@ -853,7 +712,6 @@ final class InputController {
         }
         let replacement = try Self.typedValue(value, current: current, role: axString(element, kAXRoleAttribute))
         try check(AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, replacement), operation: "set element value")
-        if let location = try? elementPoint(element) { pointerDelivered?(location, snapshot, false) }
     }
 
     static func typedValue(_ text: String, current: CFTypeRef, role: String?) throws -> CFTypeRef {

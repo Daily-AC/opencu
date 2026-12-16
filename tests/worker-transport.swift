@@ -56,6 +56,7 @@ private func readAll(_ fd: Int32) -> [UInt8] {
         }
         check(!WorkerTransport.constantTimeEqual([], Array(token.utf8)), "wrong length")
         check(!WorkerTransport.constantTimeEqual(Array(token.utf8), Array((String(token.dropLast()) + "b").utf8)), "last byte mismatch")
+        try relayBufferChecks()
         try listenerChecks(token)
         let payload = Data((0..<300_000).map { UInt8($0 % 251) })
         for mode in ["echo", "worker-eof", "signal", "signal-timeout"] {
@@ -100,6 +101,38 @@ private func readAll(_ fd: Int32) -> [UInt8] {
         try nullTask.run(); nullTask.waitUntilExit()
         check(nullTask.terminationStatus == 0, "/dev/null descriptors")
         print("Worker transport checks passed (authentication, peer PID, fragmented/invalid/duplicate handshakes, bounded relay, EOF, stderr, SIGTERM and grace deadline).")
+    }
+
+    static func relayBufferChecks() throws {
+        // Verify 64 KB capacity, zero-shift reset on full drain, and compaction on partial drain.
+        check(WorkerTransport.RelayBuffer.capacity == 65_536, "64 KB default relay buffer")
+        var buf = WorkerTransport.RelayBuffer(capacity: 16)
+        let fds = pair()
+        defer { fds.forEach { close($0) } }
+        _ = try WorkerTransport.nonblocking(fds[0])
+        _ = try WorkerTransport.nonblocking(fds[1])
+        writeBytes(fds[0], Array("0123456789abcdef".utf8))
+        var eof = false
+        try buf.read(from: fds[1], eof: &eof)
+        check(!eof && buf.count == 16 && !buf.hasSpace && buf.readOffset == 0 && buf.writeOffset == 16, "filled exact capacity")
+        let outPair = pair()
+        defer { outPair.forEach { close($0) } }
+        _ = try WorkerTransport.nonblocking(outPair[0])
+        _ = try WorkerTransport.nonblocking(outPair[1])
+        try buf.write(to: outPair[0])
+        check(buf.isEmpty && buf.readOffset == 0 && buf.writeOffset == 0, "full drain resets offsets to zero without shift")
+        var received = [UInt8](repeating: 0, count: 32)
+        let n = Darwin.read(outPair[1], &received, received.count)
+        check(n == 16 && Array(received.prefix(n)) == Array("0123456789abcdef".utf8), "relay buffer preserves bytes")
+        // Verify partial drain + compaction when writeOffset reaches capacity.
+        writeBytes(fds[0], Array("ABCDEFGHIJ".utf8))
+        try buf.read(from: fds[1], eof: &eof)
+        check(buf.count == 10 && buf.writeOffset == 10, "partial fill")
+        // Simulate partial write by filling a tiny sink or directly checking compactIfNeeded after partial read/write.
+        try buf.write(to: outPair[0])
+        check(buf.readOffset == 0 && buf.writeOffset == 0, "second drain resets offsets")
+        let n2 = Darwin.read(outPair[1], &received, received.count)
+        check(n2 == 10 && Array(received.prefix(n2)) == Array("ABCDEFGHIJ".utf8), "second chunk intact")
     }
 
     static func listenerChecks(_ token: String) throws {

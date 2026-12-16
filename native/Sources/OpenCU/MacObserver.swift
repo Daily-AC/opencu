@@ -38,7 +38,31 @@ final class MacObserver {
                 building = true
             }
         }
-        if building { try await Task.sleep(nanoseconds: 700_000_000) } // The tree is built asynchronously.
+        if building {
+            _ = try await WebAccessibilityPoll.waitForWebArea(
+                timeout: WebAccessibilityPoll.defaultTimeout,
+                interval: WebAccessibilityPoll.defaultInterval
+            ) {
+                self.hasWebArea(application)
+            }
+        }
+    }
+
+    private func hasWebArea(_ application: AXUIElement) -> Bool {
+        guard let window = axSelectedWindow(application) else { return false }
+        return WebAccessibilityPoll.hasWebArea(
+            root: AXIdentity(window),
+            role: { identity in
+                AXUIElementSetMessagingTimeout(identity.element, 0.2)
+                return axString(identity.element, kAXRoleAttribute)
+            },
+            children: { identity, limit in
+                var values: CFArray?
+                guard AXUIElementCopyAttributeValues(identity.element, kAXChildrenAttribute as CFString, 0, limit, &values) == .success,
+                      let array = values as? [AXUIElement] else { return [] }
+                return array.map(AXIdentity.init)
+            }
+        )
     }
 
     func restoreAccessibilityModes() {
@@ -163,8 +187,9 @@ final class MacObserver {
         }
     }
 
-    func observe(_ app: TargetApp, includeScreenshot: Bool, reduced: Bool = false,
-                 scope: ScopeSelection<MacScopeRoot>.Selection? = nil) async throws -> Observation {
+    func observe(_ app: TargetApp, includeScreenshot: Bool, captureOptions: CaptureOptions = CaptureOptions(),
+                 reduced: Bool = false, scope: ScopeSelection<MacScopeRoot>.Selection? = nil,
+                 agentDesktopAdmitted: Bool = false, opaqueFocusLatched: Bool = false) async throws -> Observation {
         try requireAccessibility()
         guard !app.application.isTerminated else { throw OpenCUError("APP_NOT_RUNNING", "\(app.name) is no longer running. Resolve the application again.") }
         let application = AXUIElementCreateApplication(app.pid)
@@ -184,7 +209,10 @@ final class MacObserver {
                                snapshot: WindowSnapshot(app: app, window: nil, bounds: .zero, windowID: nil,
                                                         elements: tree.elements, elementPaths: tree.paths,
                                                         elementTraits: tree.traits,
-                                                        screenshotWidth: nil, screenshotHeight: nil),
+                                                        screenshotWidth: nil, screenshotHeight: nil,
+                                                        agentDesktopAdmitted: agentDesktopAdmitted,
+                                                        elementSummaries: tree.summaries,
+                                                        activeDialogs: collectDialogs(application: application, window: nil, inTree: tree.dialogs)),
                                scopeRoot: scope.map { "\(scopePath == nil ? "gone" : "live"):\($0.identity)" })
         }
         let measuredBounds = axRect(window).flatMap { usableBounds($0) ? $0 : nil }
@@ -220,14 +248,20 @@ final class MacObserver {
         var screenshot: [String: Any]?
         var width: Int?
         var height: Int?
+        var screenshotBounds: CGRect?
         if includeScreenshot {
             do {
-                let captured = try await capture(app: app, window: window, windowID: windowID, bounds: bounds)
+                let captured = try await capture(app: app, window: window, windowID: windowID, bounds: bounds, options: captureOptions)
                 screenshot = captured.image
                 windowID = captured.windowID
                 width = captured.width
                 height = captured.height
-                lines.append("Screenshot: \(captured.width) x \(captured.height) pixels. Coordinates start at the top-left of this window image; window shadows are excluded.")
+                screenshotBounds = captured.screenshotBounds
+                if let region = captured.localRegionPoints {
+                    lines.append("Screenshot: \(captured.width) x \(captured.height) pixels (region x=\(Int(region.minX.rounded())), y=\(Int(region.minY.rounded())), width=\(Int(region.width.rounded())), height=\(Int(region.height.rounded())) points). Coordinates start at the top-left of this cropped image; window shadows are excluded.")
+                } else {
+                    lines.append("Screenshot: \(captured.width) x \(captured.height) pixels. Coordinates start at the top-left of this window image; window shadows are excluded.")
+                }
             } catch let error as OpenCUError where Self.lastingCaptureFailures.contains(error.code) {
                 // The text state remains valid; coordinate input stays unavailable without an image.
                 lines.append("Screenshot unavailable (\(error.code)): \(error.message) Indexed elements above can still be used.")
@@ -238,12 +272,23 @@ final class MacObserver {
               (axString(window, kAXTitleAttribute) ?? "") == windowTitle else {
             throw OpenCUError("WINDOW_CHANGED", "The selected window changed while it was being observed. Read the application state again before interacting.")
         }
+        let allDialogs = collectDialogs(application: application, window: window, inTree: tree.dialogs)
         let snapshot = WindowSnapshot(app: app, window: window, bounds: bounds, windowID: windowID,
                                       elements: tree.elements, elementPaths: tree.paths, elementTraits: tree.traits,
                                       screenshotWidth: width, screenshotHeight: height,
-                                      windowIsOpaque: scopePath == nil ? nil : scope?.root?.windowIsOpaque)
+                                      screenshotBounds: screenshotBounds,
+                                      windowIsOpaque: scopePath == nil ? nil : scope?.root?.windowIsOpaque,
+                                      agentDesktopAdmitted: agentDesktopAdmitted,
+                                      elementSummaries: tree.summaries,
+                                      activeDialogs: allDialogs)
         if !app.isFrontmost, snapshot.isOpaque {
-            lines.append("Background pointer and keyboard input is unsupported for this custom-drawn window (BACKGROUND_INPUT_UNSUPPORTED). Only title-bar decorations are accessible, so the engine cannot verify where input lands. Use activate_app explicitly, then read the state before input. Exposed AX actions remain available.")
+            if opaqueFocusLatched {
+                lines.append("Background pointer and keyboard input is disabled for this custom-drawn window for the rest of this session (OPAQUE_FOCUS_STOLE) because the application previously stole foreground focus. Exposed AX actions remain available.")
+            } else if agentDesktopAdmitted {
+                lines.append("This custom-drawn window exposes only title-bar decorations and is admitted on the agent desktop. Background coordinate pointer, scroll, keyboard and paste input are enabled with enforced BackgroundFocus and active focus-steal protection (OPAQUE_FOCUS_STOLE latches the session if the app steals foreground). Use fresh screenshots to verify where input lands; exposed AX actions remain available.")
+            } else {
+                lines.append("Background pointer and keyboard input is unsupported for this custom-drawn window (BACKGROUND_INPUT_UNSUPPORTED). Only title-bar decorations are accessible, so the engine cannot verify where input lands. Use activate_app explicitly, then read the state before input. Exposed AX actions remain available.")
+            }
         }
         return Observation(text: lines.joined(separator: "\n"), screenshot: screenshot, snapshot: snapshot,
                            scopeRoot: scope.map { "\(scopePath == nil ? "gone" : "live"):\($0.identity)" })
@@ -361,12 +406,13 @@ final class MacObserver {
         static let attributes = [kAXRoleAttribute, kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute,
                                  kAXIdentifierAttribute, "AXPlaceholderValue", kAXEnabledAttribute, kAXSelectedAttribute,
                                  kAXExpandedAttribute, kAXPositionAttribute, kAXSizeAttribute,
-                                 kAXRoleDescriptionAttribute] as CFArray
+                                 kAXRoleDescriptionAttribute, kAXSubroleAttribute] as CFArray
         static let containers = TreeFilter.containers
         static let passiveActions = TreeFilter.passiveActions
         static let editable: Set<String> = [kAXTextFieldRole, kAXTextAreaRole, kAXComboBoxRole]
 
         let role: String
+        let subrole: String?
         let title, description, identifier, placeholder: String?
         /// A container's localized kind, such as a web landmark, video or dialog.
         let kind: String?
@@ -389,6 +435,7 @@ final class MacObserver {
             } else { attributesAvailable = false }
             let text = { (index: Int) in (values[index] as? String).flatMap { $0.isEmpty ? nil : $0 } }
             role = values[0] as? String ?? "AXUnknown"
+            subrole = text(12)
             title = text(1); description = text(2); identifier = text(4); placeholder = text(5)
             value = values[3]
             enabled = values[6] as? Bool; selected = values[7] as? Bool; expanded = values[8] as? Bool
@@ -434,11 +481,15 @@ final class MacObserver {
     }
 
     private func accessibilityTree(window: AXUIElement?, bounds: CGRect, application: AXUIElement, focused: AXUIElement?,
-                                   expanded: Set<AXIdentity>, scopePath: [AXUIElement]? = nil) -> (lines: [String], elements: [Int: AXUIElement], paths: [Int: [AXUIElement]], traits: [Int: ObservedElementTraits], webContent: Bool) {
+                                   expanded: Set<AXIdentity>, scopePath: [AXUIElement]? = nil,
+                                   includeMenuBar: Bool = true) -> (lines: [String], elements: [Int: AXUIElement], paths: [Int: [AXUIElement]], traits: [Int: ObservedElementTraits], summaries: [Int: ObservedElementSummary], dialogs: [DialogSummary], webContent: Bool) {
         var lines: [String] = []
         var elements: [Int: AXUIElement] = [:]
         var paths: [Int: [AXUIElement]] = [:]
         var traits: [Int: ObservedElementTraits] = [:]
+        var summaries: [Int: ObservedElementSummary] = [:]
+        var dialogs: [DialogSummary] = []
+        var seenDialogs: Set<String> = []
         var indexes: [AXIdentity: Int] = [:]
         var webContent = false
         var inspected = Set<AXIdentity>()
@@ -450,7 +501,7 @@ final class MacObserver {
             webContent = scopePath.dropLast().contains { axString($0, kAXRoleAttribute) == "AXWebArea" }
             pending.append((root, 0, 0, inMenuBar, nil, scopePath, webContent))
         } else {
-            if let menuBar = elementAttribute(application, kAXMenuBarAttribute) { pending.append((menuBar, 0, 0, true, nil, [menuBar], false)) }
+            if includeMenuBar, let menuBar = elementAttribute(application, kAXMenuBarAttribute) { pending.append((menuBar, 0, 0, true, nil, [menuBar], false)) }
             if let window { pending.append((window, 0, 0, false, nil, [window], false)) }
         }
         let focusedIdentity = focused.map(AXIdentity.init)
@@ -528,6 +579,19 @@ final class MacObserver {
                     node: filterNode, children: { id, limit in readChildren(id.element, limit).map(AXIdentity.init) })
             var childDepth = depth
             var childLabel = label
+            if ChangeWatcherPolicy.isDialog(role: node.role, subrole: node.subrole) {
+                let dialogID = dialogIdentity(element, role: node.role, subrole: node.subrole, title: node.title, identifier: node.identifier)
+                if seenDialogs.insert(dialogID).inserted {
+                    dialogs.append(DialogSummary(
+                        id: dialogID,
+                        role: node.role,
+                        subrole: node.subrole,
+                        title: node.title,
+                        identifier: node.identifier,
+                        text: node.valueText ?? node.description
+                    ))
+                }
+            }
             // A link or button's own text child repeats its label.
             let repeatsLabel = node.role == kAXStaticTextRole && label != nil && node.valueText == label
             if isScopeRoot || !collapse && ((node.informative && !repeatsLabel) || identity == focusedIdentity) {
@@ -539,6 +603,18 @@ final class MacObserver {
                 traits[index] = ObservedElementTraits(role: node.role,
                     hasLabel: [node.title, node.description, node.identifier, node.placeholder, node.valueText, node.kind].contains { $0 != nil },
                     actions: node.actions.filter { !AXNode.passiveActions.contains($0) }.map(axActionLabel))
+                summaries[index] = ObservedElementSummary(
+                    index: index,
+                    role: node.role,
+                    subrole: node.subrole,
+                    title: node.title,
+                    description: node.description,
+                    identifier: node.identifier,
+                    value: node.valueText,
+                    enabled: node.enabled ?? true,
+                    lineText: line,
+                    frame: node.frame
+                )
                 indexes[identity] = index
                 lines.append(line)
                 characters += line.count + 1
@@ -572,7 +648,7 @@ final class MacObserver {
         if let focusedIdentity, let index = indexes[focusedIdentity] {
             lines.append("Focused element: [\(index)].")
         } else { lines.append("Focused element: unavailable within the observed window/menu bar.") }
-        return (lines, elements, paths, traits, webContent)
+        return (lines, elements, paths, traits, summaries, dialogs, webContent)
     }
 
     private func describe(_ element: AXUIElement, _ node: AXNode, focused: AXIdentity?) -> String {
@@ -603,7 +679,24 @@ final class MacObserver {
         return parts.joined(separator: " ")
     }
 
-    private func capture(app: TargetApp, window: AXUIElement, windowID: CGWindowID?, bounds: CGRect) async throws -> (image: [String: Any], windowID: CGWindowID, width: Int, height: Int) {
+    private func capture(app: TargetApp, window: AXUIElement, windowID: CGWindowID?, bounds: CGRect,
+                         options: CaptureOptions = CaptureOptions()) async throws -> (image: [String: Any], windowID: CGWindowID, width: Int, height: Int, screenshotBounds: CGRect, localRegionPoints: CGRect?) {
+        let captured = try await captureCGImage(app: app, window: window, windowID: windowID, bounds: bounds, captureOptions: options)
+        let plan = captured.plan!
+        let finalImage = try ScreenshotEncoder.cropIfNeeded(captured.image, plan: plan)
+        let encoded = try ScreenshotEncoder.encode(finalImage, lossless: plan.lossless)
+        return (["data": encoded.data.base64EncodedString(), "mimeType": encoded.mimeType, "width": encoded.width, "height": encoded.height],
+                captured.windowID, encoded.width, encoded.height, plan.screenshotBounds, plan.localRegionPoints)
+    }
+
+    private func captureCGImage(
+        app: TargetApp,
+        window: AXUIElement,
+        windowID: CGWindowID?,
+        bounds: CGRect,
+        captureOptions: CaptureOptions? = nil,
+        downscaleTarget: CGSize? = nil
+    ) async throws -> (image: CGImage, windowID: CGWindowID, width: Int, height: Int, plan: ScreenshotGeometry.CapturePlan?) {
         try requireCaptureAllowed?()
         try Task.checkCancellation()
         try EngineResponsibility.requireCapture()
@@ -627,19 +720,28 @@ final class MacObserver {
               abs(filter.contentRect.height - bounds.height) <= 1 else {
             throw OpenCUError("SCREENSHOT_THUMBNAIL", "Stage Manager shows this window as a \(filter.contentRect.width) x \(filter.contentRect.height) point thumbnail instead of its \(bounds.width) x \(bounds.height) point window, and macOS provides no full image of it. Use activate_app to show the window, then read it again.")
         }
-        let pixelWidth = (bounds.width * scale).rounded()
-        let pixelHeight = (bounds.height * scale).rounded()
-        guard pixelWidth >= 1, pixelHeight >= 1, pixelWidth <= 16_384, pixelHeight <= 16_384,
-              pixelWidth * pixelHeight <= 64_000_000 else {
-            throw OpenCUError("SCREENSHOT_TOO_LARGE", "This window is too large to capture. Resize the intended window or request text-only state.")
-        }
         let configuration = SCStreamConfiguration()
-        configuration.width = Int(pixelWidth)
-        configuration.height = Int(pixelHeight)
         configuration.showsCursor = false
         configuration.ignoreShadowsSingleWindow = true
         configuration.ignoreGlobalClipSingleWindow = true
-        configuration.captureResolution = .best
+        let resolvedPlan: ScreenshotGeometry.CapturePlan?
+        if let downscaleTarget {
+            resolvedPlan = nil
+            configuration.width = max(1, Int(downscaleTarget.width.rounded()))
+            configuration.height = max(1, Int(downscaleTarget.height.rounded()))
+            configuration.scalesToFit = true
+            configuration.captureResolution = .nominal
+            configuration.shouldBeOpaque = true
+        } else {
+            let plan = try ScreenshotGeometry.plan(bounds: bounds, scale: scale, options: captureOptions ?? CaptureOptions())
+            resolvedPlan = plan
+            configuration.width = plan.captureWidth
+            configuration.height = plan.captureHeight
+            configuration.scalesToFit = true
+            configuration.preservesAspectRatio = plan.lossless
+            configuration.captureResolution = plan.lossless ? .best : .nominal
+            if !plan.lossless { configuration.shouldBeOpaque = true }
+        }
         if #available(macOS 14.2, *) { configuration.includeChildWindows = false }
         let image: CGImage
         try EngineResponsibility.requireCapture() // Recheck after asynchronous enumeration.
@@ -651,14 +753,240 @@ final class MacObserver {
               let currentBounds = axRect(window), sameBounds(currentBounds, bounds) else {
             throw OpenCUError("SCREENSHOT_GEOMETRY_MISMATCH", "The window geometry changed during capture. Read its state again before using coordinates.")
         }
-        let data = NSMutableData()
-        guard let destination = CGImageDestinationCreateWithData(data, "public.png" as CFString, 1, nil) else {
-            throw OpenCUError("SCREENSHOT_ENCODING_FAILED", "Could not prepare the window PNG image.")
+        return (image, selected.windowID, image.width, image.height, resolvedPlan)
+    }
+
+    // MARK: - Local Wait & Native Batch Probing
+
+    func windowIdentityString(window: AXUIElement?, windowID: CGWindowID?) -> String {
+        if let windowID, windowID != kCGNullWindowID {
+            return "wid:\(windowID)"
         }
-        CGImageDestinationAddImage(destination, image, nil)
-        guard CGImageDestinationFinalize(destination) else { throw OpenCUError("SCREENSHOT_ENCODING_FAILED", "Could not encode the window PNG image.") }
-        return (["data": (data as Data).base64EncodedString(), "mimeType": "image/png", "width": image.width, "height": image.height],
-                selected.windowID, image.width, image.height)
+        if let window {
+            return "ax:\(CFHash(window))"
+        }
+        return "windowless"
+    }
+
+    private func dialogIdentity(_ element: AXUIElement, role: String, subrole: String?, title: String?, identifier: String?) -> String {
+        "dlg:\(CFHash(element)):\(role):\(subrole ?? ""):\(identifier ?? ""):\(title ?? "")"
+    }
+
+    private func collectDialogText(_ element: AXUIElement) -> String? {
+        var snippets: [String] = []
+        if let title = axString(element, kAXTitleAttribute), !title.isEmpty { snippets.append(title) }
+        if let desc = axString(element, kAXDescriptionAttribute), !desc.isEmpty, desc != snippets.first { snippets.append(desc) }
+        let children = Array(axChildren(element).prefix(16))
+        for child in children {
+            if let role = axString(child, kAXRoleAttribute), role == kAXStaticTextRole {
+                if let val = axString(child, kAXValueAttribute), !val.isEmpty {
+                    snippets.append(val)
+                } else if let t = axString(child, kAXTitleAttribute), !t.isEmpty {
+                    snippets.append(t)
+                }
+            }
+        }
+        return snippets.isEmpty ? nil : snippets.joined(separator: " ")
+    }
+
+    private func collectDialogs(application: AXUIElement, window: AXUIElement?, inTree: [DialogSummary]) -> [DialogSummary] {
+        var result = inTree
+        var seen = Set(inTree.map(\.id))
+        var candidates: [AXUIElement] = axWindows(application)
+        if let focusedWin = elementAttribute(application, kAXFocusedWindowAttribute) {
+            candidates.append(focusedWin)
+        }
+        if let window, let sheets = axValue(window, "AXSheets") as? [AXUIElement] {
+            candidates.append(contentsOf: sheets)
+        }
+        for candidate in candidates {
+            let role = axString(candidate, kAXRoleAttribute) ?? ""
+            let subrole = axString(candidate, kAXSubroleAttribute)
+            guard ChangeWatcherPolicy.isDialog(role: role, subrole: subrole) else { continue }
+            let title = axString(candidate, kAXTitleAttribute)
+            let identifier = axString(candidate, kAXIdentifierAttribute)
+            let id = dialogIdentity(candidate, role: role, subrole: subrole, title: title, identifier: identifier)
+            guard seen.insert(id).inserted else { continue }
+            result.append(DialogSummary(
+                id: id,
+                role: role,
+                subrole: subrole,
+                title: title,
+                identifier: identifier,
+                text: collectDialogText(candidate)
+            ))
+        }
+        return result
+    }
+
+    /// Lightweight scoped probe used by `wait_for_change` and inline `until`.
+    /// Never runs full PNG/base64 encoding; downscales to 160x120 luma only when requested.
+    func probeWindowState(
+        snapshot: WindowSnapshot,
+        scope: ScopeSelection<MacScopeRoot>.Selection?,
+        captureLuma: Bool,
+        roi: RegionROI,
+        nowMs: Double
+    ) async throws -> WindowStateProbe {
+        try requireAccessibility()
+        let app = snapshot.app
+        let expectedID = windowIdentityString(window: snapshot.window, windowID: snapshot.windowID)
+        guard !app.application.isTerminated,
+              let running = NSRunningApplication(processIdentifier: app.pid),
+              !running.isTerminated,
+              running.launchDate == app.application.launchDate else {
+            return WindowStateProbe(sameWindow: false, windowIdentity: "terminated", timestampMs: nowMs)
+        }
+        let application = AXUIElementCreateApplication(app.pid)
+        AXUIElementSetMessagingTimeout(application, 0.5)
+
+        guard let expectedWindow = snapshot.window else {
+            let hasWindow = axSelectedWindow(application) != nil || !axWindows(application).isEmpty
+            return WindowStateProbe(sameWindow: !hasWindow, windowIdentity: expectedID, timestampMs: nowMs)
+        }
+
+        // Verify the observed window itself is still alive.
+        var roleRef: CFTypeRef?
+        let liveAlive = AXUIElementCopyAttributeValue(expectedWindow, kAXRoleAttribute as CFString, &roleRef) == .success && roleRef != nil
+        let selected = axSelectedWindow(application)
+        let sameSelected = selected.map { CFEqual($0, expectedWindow) } ?? false
+        let liveWindowID = liveAlive ? inputWindowID(app: app, window: expectedWindow) : nil
+        let currentIdentity = windowIdentityString(window: liveAlive ? expectedWindow : selected, windowID: liveWindowID)
+
+        let measuredBounds = liveAlive ? (axRect(expectedWindow) ?? snapshot.bounds) : snapshot.bounds
+        let focused = elementAttribute(application, kAXFocusedUIElementAttribute)
+        let scopePath = liveScopePath(scope?.root, window: liveAlive ? expectedWindow : nil, application: application)
+        let tree = liveAlive ? accessibilityTree(
+            window: expectedWindow,
+            bounds: usableBounds(measuredBounds) ? measuredBounds : snapshot.bounds,
+            application: application,
+            focused: focused,
+            expanded: expandedMenusPID == app.pid ? expandedMenus : [],
+            scopePath: scopePath,
+            includeMenuBar: false
+        ) : (lines: [], elements: [:], paths: [:], traits: [:], summaries: [:], dialogs: [], webContent: false)
+
+        let allDialogs = collectDialogs(application: application, window: liveAlive ? expectedWindow : nil, inTree: tree.dialogs)
+        let orderedSummaries = tree.summaries.keys.sorted().compactMap { tree.summaries[$0] }
+
+        var lumaFrame: LumaFrame?
+        if captureLuma && liveAlive && sameSelected {
+            let effectiveBounds = usableBounds(measuredBounds) ? measuredBounds : snapshot.bounds
+            let downscaleSize: CGSize?
+            switch roi {
+            case .pixels:
+                downscaleSize = nil
+            case .fullWindow, .normalized:
+                downscaleSize = CGSize(width: LumaFrame.defaultWidth, height: LumaFrame.defaultHeight)
+            }
+            do {
+                let captured = try await captureCGImage(
+                    app: app,
+                    window: expectedWindow,
+                    windowID: liveWindowID ?? snapshot.windowID,
+                    bounds: effectiveBounds,
+                    downscaleTarget: downscaleSize
+                )
+                lumaFrame = FrameGate.downscaleToLuma(image: captured.image, roi: roi)
+            } catch let error as OpenCUError where error.code == "SCREENSHOT_FAILED" || error.code == "SCREENSHOT_GEOMETRY_MISMATCH" {
+                lumaFrame = nil
+            }
+        }
+
+        return WindowStateProbe(
+            sameWindow: liveAlive && sameSelected && currentIdentity == expectedID,
+            windowIdentity: currentIdentity,
+            elements: orderedSummaries,
+            dialogs: allDialogs,
+            lumaFrame: lumaFrame,
+            timestampMs: nowMs
+        )
+    }
+
+    /// Synchronous live verification between in-Swift `run_actions` steps.
+    /// Refreshes elements only when a step uses semantic target matching (`needElements == true`).
+    func checkBatchWindowState(
+        for snapshot: WindowSnapshot,
+        needElements: Bool
+    ) throws -> (check: BatchWindowCheck, refreshedSnapshot: WindowSnapshot?) {
+        try requireAccessibility()
+        let app = snapshot.app
+        guard !app.application.isTerminated,
+              let running = NSRunningApplication(processIdentifier: app.pid),
+              !running.isTerminated,
+              running.launchDate == app.application.launchDate else {
+            throw OpenCUError("STALE_APPLICATION", "The observed application exited or was replaced; get a new app state")
+        }
+        let application = AXUIElementCreateApplication(app.pid)
+        AXUIElementSetMessagingTimeout(application, 0.5)
+
+        guard let window = snapshot.window else {
+            let hasWindow = axSelectedWindow(application) != nil || !axWindows(application).isEmpty
+            let dialogs = collectDialogs(application: application, window: nil, inTree: [])
+            return (
+                BatchWindowCheck(sameWindow: !hasWindow, windowIdentity: "windowless", elements: [], dialogs: dialogs),
+                nil
+            )
+        }
+
+        var roleRef: CFTypeRef?
+        let liveAlive = AXUIElementCopyAttributeValue(window, kAXRoleAttribute as CFString, &roleRef) == .success && roleRef != nil
+        let selected = axSelectedWindow(application)
+        let sameSelected = selected.map { CFEqual($0, window) } ?? false
+        let liveWindowID = liveAlive ? inputWindowID(app: app, window: window) : nil
+        let expectedID = windowIdentityString(window: window, windowID: snapshot.windowID)
+        let currentID = windowIdentityString(window: liveAlive ? window : selected, windowID: liveWindowID)
+        let sameWindow = liveAlive && sameSelected && currentID == expectedID
+
+        if !needElements {
+            let dialogs = collectDialogs(application: application, window: liveAlive ? window : nil, inTree: [])
+            return (
+                BatchWindowCheck(sameWindow: sameWindow, windowIdentity: currentID, elements: [], dialogs: dialogs),
+                nil
+            )
+        }
+
+        guard sameWindow else {
+            let dialogs = collectDialogs(application: application, window: liveAlive ? window : nil, inTree: [])
+            return (
+                BatchWindowCheck(sameWindow: false, windowIdentity: currentID, elements: [], dialogs: dialogs),
+                nil
+            )
+        }
+
+        let liveBounds = axRect(window).flatMap { usableBounds($0) ? $0 : nil } ?? snapshot.bounds
+        let focused = elementAttribute(application, kAXFocusedUIElementAttribute)
+        let tree = accessibilityTree(
+            window: window,
+            bounds: liveBounds,
+            application: application,
+            focused: focused,
+            expanded: expandedMenusPID == app.pid ? expandedMenus : [],
+            scopePath: nil,
+            includeMenuBar: true
+        )
+        let allDialogs = collectDialogs(application: application, window: window, inTree: tree.dialogs)
+        let orderedSummaries = tree.summaries.keys.sorted().compactMap { tree.summaries[$0] }
+        let refreshed = WindowSnapshot(
+            app: app,
+            window: window,
+            bounds: liveBounds,
+            windowID: liveWindowID ?? snapshot.windowID,
+            elements: tree.elements,
+            elementPaths: tree.paths,
+            elementTraits: tree.traits,
+            screenshotWidth: nil,
+            screenshotHeight: nil,
+            screenshotBounds: nil,
+            windowIsOpaque: snapshot.windowIsOpaque,
+            agentDesktopAdmitted: snapshot.agentDesktopAdmitted,
+            elementSummaries: tree.summaries,
+            activeDialogs: allDialogs
+        )
+        return (
+            BatchWindowCheck(sameWindow: true, windowIdentity: currentID, elements: orderedSummaries, dialogs: allDialogs),
+            refreshed
+        )
     }
 
     /// How WindowServer presents the window: its composited size differs from the

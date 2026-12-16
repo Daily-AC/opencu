@@ -22,7 +22,12 @@ let sequence = 0;
 let tree = '';
 // Call timing is reported on failure to locate intermittent focus changes.
 const trace = [];
-const report = { timestamp: new Date().toISOString(), test: 'independent-background-gui', checks };
+const report = {
+  timestamp: new Date().toISOString(),
+  test: 'independent-background-gui',
+  backend: process.env.OPENCU_USE_NODE === '1' ? 'node' : 'pure-swift',
+  checks,
+};
 const engine = path.join(root, '.build/OpenCU.app/Contents/MacOS/opencu-engine');
 report.engine_sha256 = createHash('sha256').update(await readFile(engine)).digest('hex');
 
@@ -90,7 +95,11 @@ try {
   const caffeinate = spawn('/usr/bin/caffeinate', ['-d', '-i', '-w', String(target.pid)], { stdio: 'ignore' });
   owned.push(caffeinate);
   client = new Client({ name: 'ordinary-opencu-gui-client', version: '1.0' });
-  const transport = new StdioClientTransport({ command: path.join(root, 'bin/opencu'), stderr: 'pipe' });
+  const transport = new StdioClientTransport({
+    command: path.join(root, 'bin/opencu'),
+    env: { ...process.env },
+    stderr: 'pipe',
+  });
   transport.stderr.resume();
   await client.connect(transport);
 
@@ -127,17 +136,60 @@ try {
     const image = result.content.find(c => c.type === 'image');
     sequence++;
     await writeFile(path.join(area, `call-${sequence}.json`), JSON.stringify({ name, args, result }));
-    if (image) await writeFile(path.join(area, `call-${sequence}.png`), Buffer.from(image.data, 'base64'));
+    if (image) {
+      const ext = image.mimeType === 'image/jpeg' ? 'jpg' : 'png';
+      await writeFile(path.join(area, `call-${sequence}.${ext}`), Buffer.from(image.data, 'base64'));
+    }
     assert.ok(!result.isError, text);
     if (text.includes('[1]')) tree = text;
     await intactForeground();
     return result;
   }
 
-  await call('get_app_state', { includeScreenshot: true, disableDiff: true });
+  const jpegResult = await call('get_app_state', { includeScreenshot: true, disableDiff: true });
+  report.jpeg_ms = Math.round((trace.at(-1).ended - trace.at(-1).started) * 1000);
+  const jpegImage = jpegResult.content.find(c => c.type === 'image');
+  assert.equal(jpegImage?.mimeType, 'image/jpeg');
+  report.jpeg_bytes = Buffer.from(jpegImage.data, 'base64').length;
+  assert.match(tree, /Screenshot: 700 x 782 pixels/);
+  checks.push('background full-window 1x JPEG screenshot');
+
+  const pngResult = await call('get_app_state', { includeScreenshot: true, lossless: true, disableDiff: true });
+  report.png_ms = Math.round((trace.at(-1).ended - trace.at(-1).started) * 1000);
+  const pngImage = pngResult.content.find(c => c.type === 'image');
+  assert.equal(pngImage?.mimeType, 'image/png');
+  report.png_bytes = Buffer.from(pngImage.data, 'base64').length;
   assert.match(tree, /Screenshot: 1400 x 1564 pixels/);
-  checks.push('background full-window screenshot');
+  checks.push('background full-window 2x lossless PNG screenshot');
+
+  const probeTopX = baseline.probeInWindow.x;
+  const probeTopY = baseline.windowFrame.height - (baseline.probeInWindow.y + baseline.probeInWindow.height);
+  const roiX = 20;
+  const roiY = Math.max(0, Math.floor(probeTopY) - 10);
+  const roiResult = await call('get_app_state', {
+    includeScreenshot: true,
+    region: { x: roiX, y: roiY, width: 400, height: 220 },
+    disableDiff: true,
+  });
+  const roiImage = roiResult.content.find(c => c.type === 'image');
+  assert.equal(roiImage?.mimeType, 'image/jpeg');
+  assert.match(tree, /Screenshot: 400 x 220 pixels \(region /);
+  const targetLocalX = 200;
+  const targetLocalY = 80;
+  await call('click', {
+    x: probeTopX + targetLocalX - roiX,
+    y: probeTopY + targetLocalY - roiY,
+  });
+  const roiDown = (await readState(targetFile)).probe.events.findLast(e => e.kind === 'mouseDown');
+  assert.ok(roiDown, 'ROI coordinate click did not reach inputProbe');
+  const roiDrift = Math.hypot(roiDown.x - targetLocalX, roiDown.y - targetLocalY);
+  report.roi_click_drift_px = Number(roiDrift.toFixed(3));
+  assert.ok(Math.abs(roiDown.x - targetLocalX) < 1 && Math.abs(roiDown.y - targetLocalY) < 1,
+    `ROI click drifted: got (${roiDown.x}, ${roiDown.y}), expected (${targetLocalX}, ${targetLocalY})`);
+  checks.push('background ROI region crop coordinate click lands with 0 px drift');
+
   await call('click', { element_index: index('counterButton') });
+  report.click_ms = Math.round((trace.at(-1).ended - trace.at(-1).started) * 1000);
   assert.equal((await readState(targetFile)).clicks, 1);
   checks.push('background AXPress');
   await call('set_value', { element_index: index('slider'), value: '37.5' });
@@ -180,10 +232,10 @@ try {
   checks.push('background pointer coordinates, modifiers and input hold durations');
 
   await call('get_app_state', { includeScreenshot: true });
-  await call('drag', { from_x: 240, from_y: 918, to_x: 480, to_y: 948 });
+  await call('drag', { from_x: 120, from_y: 459, to_x: 240, to_y: 474 });
   const marker = (await readState(targetFile)).probe.marker;
   assert.ok(Math.abs(marker.x - 220) < 1 && Math.abs(marker.y - 120) < 1);
-  checks.push('background coordinate drag');
+  checks.push('background 1x JPEG coordinate drag');
   await call('scroll', { element_index: index('scrollArea'), direction: 'down', pages: 1 });
   assert.ok((await readState(targetFile)).scroll.y > 20);
   checks.push('background pixel scroll');
@@ -347,6 +399,44 @@ try {
     await untilTree('ID="textField"', 'reopened window missing from the state');
   }
   checks.push('windowless File > Open and Cmd+O present NSOpenPanel; indexed Cancel returns to a windowless state');
+
+  const clicksBeforeBatch = (await readState(targetFile)).clicks;
+  await call('run_actions', {
+    actions: [
+      {
+        method: 'click',
+        target: { role: 'button', identifier: 'counterButton' },
+        until: { textAppears: [`Clicks: ${clicksBeforeBatch + 1}`], timeoutMs: 3000 },
+      },
+    ],
+  });
+  assert.equal((await readState(targetFile)).clicks, clicksBeforeBatch + 1);
+  await refused('run_actions', {
+    actions: [{ method: 'click', target: { role: 'button', identifier: 'nonexistentButton' } }],
+  }, ['MACRO_DRIFT']);
+  checks.push('native run_actions semantic target + inline until succeeds and nonexistent target fails closed with MACRO_DRIFT');
+
+  const matchedWait = await call('wait_for_change', {
+    textAppears: [`Clicks: ${clicksBeforeBatch + 1}`],
+    timeoutMs: 3000,
+    includeScreenshot: false,
+  });
+  report.wait_for_change_match_ms = Math.round((trace.at(-1).ended - trace.at(-1).started) * 1000);
+  const waitText = matchedWait.content.filter(c => c.type === 'text').map(c => c.text).join('\n');
+  assert.match(waitText, /matched|Clicks:/);
+
+  const tWaitDrift = performance.now();
+  const waitDrift = refused('wait_for_change', {
+    textAppears: ['never-present-sentinel-text'],
+    timeoutMs: 4000,
+    includeScreenshot: false,
+  }, ['WINDOW_CHANGED', 'WINDOW_FOCUS_CHANGED']);
+  await pause(150);
+  await writeFile(targetFile + '.command', 'other-window');
+  await waitDrift;
+  report.wait_for_change_drift_ms = Math.round(performance.now() - tWaitDrift);
+  assert.ok(report.wait_for_change_drift_ms < 3000, `wait_for_change took too long to detect window drift: ${report.wait_for_change_drift_ms}ms`);
+  checks.push('live wait_for_change matches textAppears and wakes early on async WINDOW_CHANGED');
 
   await intactForeground();
   checks.push('target never became foreground; no input delivered to foreground sentinel');

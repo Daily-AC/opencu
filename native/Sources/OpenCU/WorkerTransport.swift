@@ -193,6 +193,77 @@ enum WorkerTransport {
         throw Failure("relay handshake acknowledgement timed out")
     }
 
+    /// Fixed 64 KB zero-shift offset buffer for high-throughput nonblocking relay.
+    /// Steady-state drains reset both offsets to zero in O(1) without shifting or allocating.
+    struct RelayBuffer {
+        static let capacity = 65_536
+        private var storage: [UInt8]
+        private(set) var readOffset = 0
+        private(set) var writeOffset = 0
+
+        init(capacity: Int = RelayBuffer.capacity) {
+            self.storage = [UInt8](repeating: 0, count: capacity)
+        }
+
+        var count: Int { writeOffset - readOffset }
+        var isEmpty: Bool { readOffset == writeOffset }
+        var hasSpace: Bool { count < storage.count }
+
+        mutating func clear() {
+            readOffset = 0
+            writeOffset = 0
+        }
+
+        mutating func compactIfNeeded() {
+            guard writeOffset == storage.count, readOffset > 0 else { return }
+            let unread = count
+            if unread > 0 {
+                storage.withUnsafeMutableBufferPointer { buf in
+                    _ = memmove(buf.baseAddress!, buf.baseAddress!.advanced(by: readOffset), unread)
+                }
+            }
+            readOffset = 0
+            writeOffset = unread
+        }
+
+        mutating func read(from fd: Int32, eof: inout Bool, eofOnWouldBlock: Bool = false) throws {
+            compactIfNeeded()
+            let space = storage.count - writeOffset
+            guard space > 0 else { return }
+            let writtenOffset = writeOffset
+            let n = storage.withUnsafeMutableBufferPointer { buf in
+                Darwin.read(fd, buf.baseAddress!.advanced(by: writtenOffset), space)
+            }
+            if n > 0 {
+                writeOffset += n
+            } else if n == 0 || (n < 0 && errno == ECONNRESET) {
+                eof = true
+            } else if errno == EAGAIN && eofOnWouldBlock {
+                eof = true
+            } else if errno != EAGAIN && errno != EINTR {
+                throw Failure("relay read failed")
+            }
+        }
+
+        mutating func write(to fd: Int32) throws {
+            let unread = count
+            guard unread > 0 else { return }
+            let offset = readOffset
+            let n = storage.withUnsafeBufferPointer { buf in
+                Darwin.write(fd, buf.baseAddress!.advanced(by: offset), unread)
+            }
+            if n > 0 {
+                readOffset += n
+                if readOffset == writeOffset {
+                    readOffset = 0
+                    writeOffset = 0
+                }
+            } else if n < 0 && errno != EAGAIN && errno != EINTR {
+                throw Failure("relay write failed")
+            }
+        }
+    }
+
     /// Bounded queues and nonblocking writes keep both streams and signals live
     /// even if a client stops reading. A half-close preserves pending responses.
     static func relay(stdio: Int32, stderrSocket: Int32?, input: Int32 = STDIN_FILENO,
@@ -203,15 +274,14 @@ enum WorkerTransport {
         for fd in [input, output, errorOutput, stdio] + (stderrSocket.map { [$0] } ?? []) {
             if originals[fd] == nil { originals[fd] = try nonblocking(fd) }
         }
-        let limit = 65_536
-        var toWorker = Data(), toOutput = Data(), toError = Data()
+        var toWorker = RelayBuffer(), toOutput = RelayBuffer(), toError = RelayBuffer()
         var inputEOF = false, workerEOF = false, errorEOF = stderrSocket == nil, writeClosed = false
         var signalDeadline: TimeInterval?
         while true {
             if interrupted != 0 && signalDeadline == nil {
                 signalDeadline = now + signalGrace
                 inputEOF = true
-                toWorker.removeAll()
+                toWorker.clear()
                 shutdown(stdio, SHUT_WR)
                 writeClosed = true
             }
@@ -221,19 +291,19 @@ enum WorkerTransport {
             }
             // Once stdout closes, drain currently available diagnostics but do
             // not wait for an inherited stderr descriptor in another process.
-            if workerEOF, let fd = stderrSocket, !errorEOF, toError.count < limit {
-                try receive(fd, into: &toError, eof: &errorEOF, eofOnWouldBlock: true)
+            if workerEOF, let fd = stderrSocket, !errorEOF, toError.hasSpace {
+                try toError.read(from: fd, eof: &errorEOF, eofOnWouldBlock: true)
             }
             if workerEOF && toOutput.isEmpty && toError.isEmpty && errorEOF {
                 return interrupted == 0 ? 0 : 128 + interrupted
             }
             var polling: [pollfd] = []
-            if !inputEOF && !workerEOF && toWorker.count < limit { polling.append(pollfd(fd: input, events: Int16(POLLIN), revents: 0)) }
+            if !inputEOF && !workerEOF && toWorker.hasSpace { polling.append(pollfd(fd: input, events: Int16(POLLIN), revents: 0)) }
             var socketEvents: Int16 = 0
-            if !workerEOF && toOutput.count < limit { socketEvents |= Int16(POLLIN) }
+            if !workerEOF && toOutput.hasSpace { socketEvents |= Int16(POLLIN) }
             if !workerEOF && !toWorker.isEmpty { socketEvents |= Int16(POLLOUT) }
             if socketEvents != 0 { polling.append(pollfd(fd: stdio, events: socketEvents, revents: 0)) }
-            if let fd = stderrSocket, !errorEOF && toError.count < limit { polling.append(pollfd(fd: fd, events: Int16(POLLIN), revents: 0)) }
+            if let fd = stderrSocket, !errorEOF && toError.hasSpace { polling.append(pollfd(fd: fd, events: Int16(POLLIN), revents: 0)) }
             if !toOutput.isEmpty { polling.append(pollfd(fd: output, events: Int16(POLLOUT), revents: 0)) }
             if !toError.isEmpty { polling.append(pollfd(fd: errorOutput, events: Int16(POLLOUT), revents: 0)) }
             let ready = poll(&polling, nfds_t(polling.count), 50)
@@ -243,32 +313,16 @@ enum WorkerTransport {
                 // Darwin poll reports POLLNVAL for /dev/null and some regular
                 // files. Let read/write establish EOF or EBADF for these fds.
                 if item.revents & Int16(POLLIN | POLLHUP | POLLERR | POLLNVAL) != 0 {
-                    if item.fd == input { try receive(input, into: &toWorker, eof: &inputEOF) }
-                    else if item.fd == stdio && !workerEOF { try receive(stdio, into: &toOutput, eof: &workerEOF) }
-                    else if item.fd == stderrSocket { try receive(item.fd, into: &toError, eof: &errorEOF) }
+                    if item.fd == input { try toWorker.read(from: input, eof: &inputEOF) }
+                    else if item.fd == stdio && !workerEOF { try toOutput.read(from: stdio, eof: &workerEOF) }
+                    else if item.fd == stderrSocket { try toError.read(from: item.fd, eof: &errorEOF) }
                 }
                 if item.revents & Int16(POLLOUT | POLLHUP | POLLERR | POLLNVAL) != 0 {
-                    if item.fd == stdio && !workerEOF { try send(stdio, from: &toWorker) }
-                    else if item.fd == output { try send(output, from: &toOutput) }
-                    else if item.fd == errorOutput { try send(errorOutput, from: &toError) }
+                    if item.fd == stdio && !workerEOF { try toWorker.write(to: stdio) }
+                    else if item.fd == output { try toOutput.write(to: output) }
+                    else if item.fd == errorOutput { try toError.write(to: errorOutput) }
                 }
             }
         }
-    }
-
-    private static func receive(_ fd: Int32, into data: inout Data, eof: inout Bool, eofOnWouldBlock: Bool = false) throws {
-        var buffer = [UInt8](repeating: 0, count: 4096)
-        let count = Darwin.read(fd, &buffer, buffer.count)
-        if count > 0 { data.append(contentsOf: buffer.prefix(count)) }
-        else if count == 0 || (count < 0 && errno == ECONNRESET) { eof = true }
-        else if errno == EAGAIN && eofOnWouldBlock { eof = true }
-        else if errno != EAGAIN && errno != EINTR { throw Failure("relay read failed") }
-    }
-
-    private static func send(_ fd: Int32, from data: inout Data) throws {
-        guard !data.isEmpty else { return }
-        let count = data.withUnsafeBytes { Darwin.write(fd, $0.baseAddress, min(data.count, 4096)) }
-        if count > 0 { data.removeFirst(count) }
-        else if count < 0 && errno != EAGAIN && errno != EINTR { throw Failure("relay write failed") }
     }
 }

@@ -1,16 +1,20 @@
-import AppKit
 import Foundation
 import Darwin
+
+struct LaunchedWorker {
+    let job: WorkerJob
+    let stdio: Int32
+    let stderr: Int32?
+    var pid: pid_t { job.pid }
+}
 
 /// launchd owns the worker: a per-connection Interactive job in the person's GUI
 /// domain gives it its own responsibility, resource coalition and scheduling
 /// class. LaunchServices was not used: an app it launches holds activation rights
 /// that turned OpenCU's background focus on system Open/Save panels into real
 /// activation. The calling process never creates NSApplication or engine state.
-@MainActor
 enum WorkerLauncher {
-    static func relay(mode: String) -> Int32 {
-        WorkerTransport.installSignals()
+    static func launchWorker(mode: String, environment sourceEnv: [String: String] = ProcessInfo.processInfo.environment) throws -> LaunchedWorker {
         var job: WorkerJob?
         do {
             guard let executable = Bundle.main.executablePath else { throw WorkerTransport.Failure("cannot locate the OpenCU executable") }
@@ -20,7 +24,7 @@ enum WorkerLauncher {
             let token = random.map { String(format: "%02x", $0) }.joined()
             var environment = ["OPENCU_WORKER_TOKEN": token]
             for key in ["HOME", "TMPDIR", "PATH", "LANG"] + AgentConfig.forwardedEnvironmentKeys {
-                if let value = ProcessInfo.processInfo.environment[key], !value.isEmpty { environment[key] = value }
+                if let value = sourceEnv[key], !value.isEmpty { environment[key] = value }
             }
             do {
                 let launchdLease = AdvisoryFileLock.acquireSync(path: AgentConfig.launchdLockPath, timeout: 15.0)
@@ -30,20 +34,40 @@ enum WorkerLauncher {
                                           environment: environment, directory: listener.directory)
             }
             let channels = try listener.acceptChannels(token: token, workerPID: job!.pid, doctor: mode == "doctor")
-            defer { for fd in channels.values { close(fd) } }
-            var status = try WorkerTransport.relay(stdio: channels["stdio"]!, stderrSocket: channels["stderr"])
-            if status == 0, WorkerTransport.interrupted == 0, let outcome = job?.exitStatus(), outcome.exitCode != 0 {
+            guard let stdio = channels["stdio"] else {
+                for fd in channels.values { close(fd) }
+                throw WorkerTransport.Failure("missing stdio worker channel")
+            }
+            return LaunchedWorker(job: job!, stdio: stdio, stderr: channels["stderr"])
+        } catch {
+            // A failed start must not leave a job or an unconnected worker behind.
+            job?.remove()
+            throw error
+        }
+    }
+
+    static func relay(mode: String) -> Int32 {
+        WorkerTransport.installSignals()
+        var launched: LaunchedWorker?
+        do {
+            let worker = try launchWorker(mode: mode)
+            launched = worker
+            defer {
+                close(worker.stdio)
+                if let errFD = worker.stderr { close(errFD) }
+            }
+            var status = try WorkerTransport.relay(stdio: worker.stdio, stderrSocket: worker.stderr)
+            if status == 0, WorkerTransport.interrupted == 0, let outcome = worker.job.exitStatus(), outcome.exitCode != 0 {
                 if let sig = outcome.signal {
-                    let line = "OpenCU worker (\(job!.pid)) terminated by signal \(sig).\n"
+                    let line = "OpenCU worker (\(worker.pid)) terminated by signal \(sig).\n"
                     line.withCString { _ = Darwin.write(STDERR_FILENO, $0, strlen($0)) }
                 }
                 status = outcome.exitCode
             }
-            job?.remove()
+            worker.job.remove()
             return status
         } catch {
-            // A failed start must not leave a job or an unconnected worker behind.
-            job?.remove()
+            launched?.job.remove()
             let line = "OpenCU relay: \(error).\n"
             line.withCString { _ = Darwin.write(STDERR_FILENO, $0, strlen($0)) }
             return WorkerTransport.interrupted == 0 ? 1 : 128 + WorkerTransport.interrupted

@@ -89,7 +89,7 @@ def run(command, *, cwd, env=None, input=None, timeout=30):
     return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
 
 
-def extract_release(archive, destination):
+def extract_release(archive, destination, *, pure_swift=False):
     """The release format contains ordinary files/directories, never links or devices."""
     with tarfile.open(archive, "r:gz") as bundle:
         members = bundle.getmembers()
@@ -102,10 +102,14 @@ def extract_release(archive, destination):
                     "Release contains an unsafe or duplicate archive path")
             require(member.isfile() or member.isdir(), "Release contains a link or special file")
             require(not FORBIDDEN_PARTS.intersection(path.parts), "Release contains a legacy or private component")
+            if pure_swift:
+                require("node_modules" not in path.parts and ".dependencies" not in path.parts,
+                        "Pure-Swift release must not contain Node.js or node_modules")
             seen.add(member.name)
             if member.isfile() and member.name.startswith("opencu/tests/fixtures/"):
                 fixtures.add(str(path.relative_to("opencu")))
-        require(fixtures == FIXTURES, "Release fixtures differ from the independent allowlist")
+        if not pure_swift:
+            require(fixtures == FIXTURES, "Release fixtures differ from the independent allowlist")
         for member in members:
             target = destination / member.name
             if member.isdir():
@@ -133,6 +137,120 @@ def dependency_fingerprint(package):
     encoded = json.dumps(inventory, sort_keys=True, separators=(",", ":")).encode()
     return {"files": len(inventory), "tree_sha256": hashlib.sha256(encoded).hexdigest(),
             "format": "SHA-256 of compact sorted-key UTF-8 JSON; sorted file paths, SHA-256, size and mode"}
+
+
+def verify_pure_swift_mcp(entry, environment, isolated_home):
+    """Drive the standalone pure-Swift MCP server directly via Python stdio (zero Node.js)."""
+    proc = subprocess.Popen([str(entry), "mcp"], cwd=isolated_home, env=environment,
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, start_new_session=True)
+    try:
+        def rpc(req_id, method, params=None):
+            msg = {"jsonrpc": "2.0", "id": req_id, "method": method}
+            if params is not None:
+                msg["params"] = params
+            proc.stdin.write(json.dumps(msg) + "\n")
+            proc.stdin.flush()
+            require(select.select([proc.stdout], [], [], 20)[0], f"Pure-Swift MCP timed out on {method}")
+            return json.loads(proc.stdout.readline())
+
+        init = rpc(1, "initialize", {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "opencu-pure-swift-verify", "version": "1.0.0"}})
+        require(init.get("result", {}).get("serverInfo", {}).get("name") == "opencu", "Unexpected MCP serverInfo")
+        proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
+        proc.stdin.flush()
+        listed = rpc(2, "tools/list", {})
+        tools = listed.get("result", {}).get("tools", [])
+        require(any(t.get("name") == "list_apps" for t in tools), "Missing list_apps tool")
+        called = rpc(3, "tools/call", {"name": "list_apps", "arguments": {}})
+        tool_res = called.get("result", {})
+        require(not tool_res.get("isError"), "list_apps returned error")
+        text = "\n".join(c["text"] for c in tool_res.get("content", []) if c.get("type") == "text")
+        apps = json.loads(text)
+        require(isinstance(apps, list) and len(apps) > 0, "Empty application inventory")
+        return {"mcp_initialized": True, "tool_count": len(tools),
+                "list_apps_called": True, "app_count": len(apps), "inventory_recorded": False}
+    finally:
+        proc.stdin.close()
+        try:
+            proc.wait(timeout=6)
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGTERM)
+            proc.wait(timeout=3)
+        proc.stdout.close()
+        proc.stderr.close()
+
+
+def verify_pure_swift(archive, evidence):
+    with tempfile.TemporaryDirectory(prefix="opencu-pure-swift-check-") as temporary:
+        area = pathlib.Path(temporary).resolve()
+        package = area / "opencu"
+        isolated_home, isolated_tmp = area / "empty-home", area / "tmp"
+        isolated_home.mkdir()
+        isolated_tmp.mkdir()
+        entries, _ = extract_release(archive, area, pure_swift=True)
+        evidence.update(archive_entries=entries, runtime="pure-swift")
+        manifest = json.loads((package / "manifest.json").read_text())
+        require(manifest["name"] == "opencu" and manifest["runtime"] == "pure-swift"
+                and manifest["node_included"] is False and manifest["node_modules_included"] is False
+                and manifest["proprietary_runtime_included"] is False,
+                "Pure-Swift release manifest failed integrity checks")
+        resources = package / ".build/OpenCU.app/Contents/Resources"
+        for resource in ["AppIcon.icns", "en.lproj/Presence.strings", "zh-Hans.lproj/Presence.strings"]:
+            require((resources / resource).is_file() and (resources / resource).stat().st_size > 0,
+                    "Pure-Swift release is missing required resources")
+        evidence["presence_resources_verified"] = True
+        engine = package / ".build/OpenCU.app/Contents/MacOS/opencu-engine"
+        evidence["engine_sha256"] = sha256(engine)
+        require(evidence["engine_sha256"] == manifest["engine"]["executable_sha256"],
+                "Extracted pure-Swift engine differs from manifest")
+        evidence["extracted_binary_hashes_match_manifest"] = True
+        checked = run(["/usr/bin/codesign", "--verify", "--deep", "--strict", str(package / ".build/OpenCU.app")], cwd=area)
+        require(checked.returncode == 0, "Extracted OpenCU.app signature verification failed")
+        evidence["extracted_signatures_verified"] = True
+        environment = {"HOME": str(isolated_home), "TMPDIR": str(isolated_tmp) + "/",
+                       "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "en_US.UTF-8"}
+        evidence["home_started_empty"] = not any(isolated_home.iterdir())
+        version = run([str(engine), "--version"], cwd=isolated_home, env=environment)
+        require(version.returncode == 0, "Pure-Swift engine version check failed")
+        evidence["engine_version"] = version.stdout.strip()
+        doctor = subprocess.Popen([str(engine), "serve"], cwd=isolated_home,
+                                  env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True)
+        try:
+            doctor.stdin.write(json.dumps({"id": 1, "method": "doctor", "params": {}}) + "\n")
+            doctor.stdin.flush()
+            require(select.select([doctor.stdout], [], [], 30)[0], "Native doctor timed out")
+            reply = json.loads(doctor.stdout.readline())
+            worker_pid = reply["result"]["workerPID"]
+            require(worker_pid != doctor.pid, "Doctor ran in the relay")
+            worker_environment = subprocess.run(
+                ["/bin/ps", "eww", "-p", str(worker_pid), "-o", "command="],
+                capture_output=True, text=True, timeout=5)
+            require(worker_environment.returncode == 0
+                    and "HOME=" + str(isolated_home) in worker_environment.stdout.split(),
+                    "Empty HOME did not reach the launchd worker")
+            require(worker_environment.stdout.strip().startswith(str(engine) + " worker serve "),
+                    "launchd started a different executable than the extracted release")
+            evidence["worker_received_empty_home"] = True
+            evidence["worker_used_extracted_bundle"] = True
+        finally:
+            doctor.stdin.close()
+            try:
+                doctor.wait(timeout=6)
+            except subprocess.TimeoutExpired:
+                doctor.kill()
+                doctor.wait(timeout=3)
+            doctor.stdout.close()
+            doctor.stderr.close()
+        require(doctor.returncode == 0, "Native doctor process failed")
+        result = reply["result"]
+        require(result["launchedBy"] == "launchd" and result["workerPID"] == result["responsiblePID"]
+                and result["captureContext"]["verifiedSelfResponsible"] is True,
+                "Release worker is not independently self-responsible")
+        evidence["native_doctor"] = {key: result[key] for key in ["engine", "version", "transport", "requiresAccount", "requiresOfficialRuntime", "launchedBy"]}
+        evidence["worker_verified_self_responsible"] = True
+        evidence.update(verify_pure_swift_mcp(package / "bin/opencu", environment, isolated_home))
 
 
 def verify(archive, evidence):
@@ -268,13 +386,16 @@ def verify(archive, evidence):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--archive", type=pathlib.Path, default=ROOT / "dist/opencu-macos-arm64.tar.gz")
+    parser.add_argument("--pure-swift", action="store_true",
+                        help="Verify standalone pure-Swift macOS arm64 archive without Node.js")
+    parser.add_argument("--archive", type=pathlib.Path, default=None)
     parser.add_argument("--output", type=pathlib.Path,
                         help="Also save the receipt here; the exact archive receipt is always written beside the archive")
     args = parser.parse_args()
     if platform.system() != "Darwin" or platform.machine() != "arm64":
         raise SystemExit("This verifier requires macOS arm64 and the built-in sandbox-exec tool.")
-    archive = args.archive.expanduser().resolve(strict=True)
+    default_archive = ROOT / ("dist/opencu-macos-arm64-pure-swift.tar.gz" if args.pure_swift else "dist/opencu-macos-arm64.tar.gz")
+    archive = (args.archive or default_archive).expanduser().resolve(strict=True)
     sidecar = archive.with_name(archive.name + ".verification.json")
     outputs = {sidecar}
     if args.output:
@@ -282,7 +403,7 @@ def main():
     if archive in outputs:
         raise SystemExit("Receipt output must not replace the archive being verified.")
     evidence = {
-        "test": "independent-release-empty-home-read-only",
+        "test": "independent-pure-swift-release-empty-home-read-only" if args.pure_swift else "independent-release-empty-home-read-only",
         "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "host_macos_version": platform.mac_ver()[0], "arch": platform.machine(),
         "archive": archive.name, "archive_bytes": archive.stat().st_size, "archive_sha256": sha256(archive),
@@ -291,7 +412,10 @@ def main():
         "gui_calls": 0, "input_calls": 0, "permission_requests": 0, "inventory_recorded": False,
     }
     try:
-        verify(archive, evidence)
+        if args.pure_swift:
+            verify_pure_swift(archive, evidence)
+        else:
+            verify(archive, evidence)
         require(sha256(archive) == evidence["archive_sha256"], "Archive changed during verification")
         evidence["ok"] = True
     except (OSError, ValueError, KeyError, RuntimeError, tarfile.TarError) as error:

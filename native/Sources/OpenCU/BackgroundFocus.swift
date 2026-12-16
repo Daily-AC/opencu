@@ -18,6 +18,7 @@ final class BackgroundFocus {
     private var needsRefresh = true
     private var observer: NSObjectProtocol?
     var pid: pid_t { target.pid }
+    var isSynthetic: Bool { synthetic }
 
     init(snapshot: WindowSnapshot) throws {
         target = snapshot.app

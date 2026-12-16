@@ -129,20 +129,13 @@ rl.on('line', line => {
   });
 });
 
-test('WorkerLauncher guards launchd bootstrap with inter-process lock and CompanionBroadcaster stays secret-free', async () => {
+test('WorkerLauncher guards launchd bootstrap with inter-process lock and PresenceController preserves menu-bar Stop without overlay chrome', async () => {
   const launcher = await readFile(path.join(root, 'native/Sources/OpenCU/WorkerLauncher.swift'), 'utf8');
   assert.match(launcher, /AgentConfig\.forwardedEnvironmentKeys/);
   assert.match(launcher, /AgentConfig\.launchdLockPath/);
 
   const presence = await readFile(path.join(root, 'native/Sources/OpenCU/PresenceController.swift'), 'utf8');
-  assert.match(presence, /NSWindow\.Level = \.statusBar/);
-  assert.match(presence, /OverlayDisplayPolicy\.resolve\(/);
-  assert.match(presence, /policy\.sharingReadOnly \? \.readOnly : \.none/);
-  assert.match(presence, /\.moveToActiveSpace/);
-  assert.match(presence, /OverlayDisplayPolicy\.liveOnscreenBounds\(/);
-
-  const broadcaster = await readFile(path.join(root, 'native/Sources/OpenCU/CompanionBroadcaster.swift'), 'utf8');
-  assert.match(broadcaster, /SOCK_DGRAM/);
-  assert.match(broadcaster, /cg_points_top_left/);
-  assert.doesNotMatch(broadcaster, /args\["text"\]|args\["value"\]|args\["key"\]|NSPasteboard|kAXTitleAttribute|kAXValueAttribute/);
+  assert.match(presence, /NSStatusBar\.system\.statusItem/);
+  assert.match(presence, /@objc func stop\(\)/);
+  assert.doesNotMatch(presence, /SwarmAgent|BadgeView|AgentCursorView|1\.0 \/ 60/);
 });

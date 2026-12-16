@@ -39,7 +39,7 @@ def sha256(path):
 
 def sources():
     files = [NATIVE / "Package.swift", *sorted(path for path in (NATIVE / "Resources").rglob("*") if path.is_file()), NATIVE / "Artwork/AppIcon-1024.png",
-             ROOT / "scripts/render-presence.py", ROOT / "scripts/render-presence.swift", *sorted((NATIVE / "Sources").rglob("*.swift"))]
+             ROOT / "scripts/render-presence.py", *sorted((NATIVE / "Sources").rglob("*.swift"))]
     return {str(path.relative_to(ROOT)): sha256(path) for path in files}
 
 
@@ -165,6 +165,7 @@ def main():
         executable = app / "Contents/MacOS/opencu-engine"
         executable.parent.mkdir(parents=True)
         shutil.copy2(binaries / "opencu-engine", executable)
+        subprocess.run(["strip", "-x", str(executable)], check=True)
         with (NATIVE / "Resources/Info.plist").open("rb") as handle:
             info = plistlib.load(handle)
         info["CFBundleShortVersionString"] = version
