@@ -69,7 +69,7 @@ irm https://github.com/Daily-AC/opencu/releases/latest/download/install.ps1 | ie
 curl -fsSL https://github.com/Daily-AC/opencu/releases/latest/download/install.sh | sh
 ```
 
-**macOS** · Apple silicon, macOS 14 or later, Node.js 22+
+**macOS** · Apple silicon, macOS 14 or later (`bin/opencu` runs the native Pure-Swift MCP server by default; npm install uses Node.js 22+, standalone `--pure-swift` archives need no Node runtime; set `OPENCU_USE_NODE=1` for the Node fallback)
 
 ```sh
 npm install -g @z10/opencu
@@ -125,15 +125,16 @@ Then ask your agent to do something in an app. It starts by reading the app with
 | Tool | What it does |
 |---|---|
 | `list_apps` | List running and launchable apps |
-| `get_app_state` | Read a window's accessibility tree, with a screenshot on request; launches the app if needed |
+| `get_app_state` | Read a window's accessibility tree, with a screenshot on request (macOS defaults to 1× / ≤1280 px JPEG; supports `lossless: true` PNG and `region` crops); launches the app if needed |
 | `click` · `drag` · `scroll` | Act on an element by its index, or on screenshot coordinates |
 | `type_text` · `paste` · `press_key` | Type Unicode text, paste, send keys and shortcuts |
 | `set_value` · `select_text` · `perform_secondary_action` | Change values and use an element's own actions |
 | `activate_app` | Bring an app to the front when a step needs it |
-| `run_actions` | Run up to 16 actions in one call and return one final state |
+| `run_actions` | Run up to 16 actions in one call and return one final state (macOS runs in-Swift with optional semantic `target` matching / `MACRO_DRIFT` and inline `until` waits) |
+| `wait_for_change` | Wait locally on macOS for text, element, dialog or visual region changes (`AXObserver` + `160×120` frame gate, bounded and cancellable) |
 | `agent_desktop` | Start, check or stop the agent desktop |
 
-`select_text` is macOS and Linux only. Linux has no `agent_desktop`.
+`select_text` is macOS and Linux only. `wait_for_change` is macOS only. Linux has no `agent_desktop`.
 
 Input requires a fresh observation of the same app, and every error starts with a
 stable code such as `STOPPED_BY_PERSON`. Details are in [Tools](docs/tools.md) and
@@ -219,8 +220,10 @@ and files, and any local process that can run `opencu` uses its permissions.
   from a computer over adb; the npm package installs only on Apple silicon Macs, and
   other computers build from source. The phone app is optional
   and only shows status, a preview and Stop.
-- Custom-drawn apps such as Blender, and windows in the Stage Manager strip, need
-  the foreground.
+- Custom-drawn apps such as Blender, and windows in the Stage Manager strip, normally
+  need the foreground (`BACKGROUND_INPUT_UNSUPPORTED`). Inside an admitted macOS
+  `agent_desktop` window, guarded background input is enabled with an
+  `OPAQUE_FOCUS_STOLE` focus-steal breaker (prefer `paste` for CJK text).
 
 The full list, with measurements, is in [Limitations](docs/limitations.md).
 
@@ -247,9 +250,9 @@ foreground and operates the other in the background through the MCP server. On
 Windows, `node scripts/verify-gui-win.mjs` uses disposable WinForms and Chrome
 fixtures and takes the foreground.
 
-`python3 scripts/package-opencu.py` builds a self-contained archive with Node and
-the MCP dependencies for your own Macs, signed with your local identity, and
-`python3 scripts/verify-release.py` checks it offline.
+`python3 scripts/package-opencu.py --pure-swift` builds a standalone zero-Node
+macOS archive (`opencu-engine mcp`), and `python3 scripts/verify-release.py --pure-swift`
+checks it offline. Omit `--pure-swift` to bundle Node and the MCP dependencies instead.
 
 ## License
 

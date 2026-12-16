@@ -60,7 +60,7 @@ irm https://github.com/Daily-AC/opencu/releases/latest/download/install.ps1 | ie
 curl -fsSL https://github.com/Daily-AC/opencu/releases/latest/download/install.sh | sh
 ```
 
-**macOS** · Apple 芯片，macOS 14 及以上，需要 Node.js 22+
+**macOS** · Apple 芯片，macOS 14 及以上（`bin/opencu` 默认直接运行纯 Swift 原生 MCP 服务；npm 安装需要 Node.js 22+，独立 `--pure-swift` 发布包运行时无需 Node，设 `OPENCU_USE_NODE=1` 可回退 Node 实现）
 
 ```sh
 npm install -g @z10/opencu
@@ -115,15 +115,16 @@ Windows、Linux 和安卓把 `opencu` 换成上表里的命令。
 | 工具 | 作用 |
 |---|---|
 | `list_apps` | 列出正在运行和可以启动的应用 |
-| `get_app_state` | 读取窗口的无障碍元素树，需要时附带截图；应用没开会先启动 |
+| `get_app_state` | 读取窗口的无障碍元素树，需要时附带截图（macOS 默认 1× / ≤1280 px JPEG，支持 `lossless: true` 无损 PNG 和 `region` 局部裁切）；应用没开会先启动 |
 | `click` · `drag` · `scroll` | 按元素编号或截图坐标操作 |
 | `type_text` · `paste` · `press_key` | 输入任意文字、粘贴、发送按键和快捷键 |
 | `set_value` · `select_text` · `perform_secondary_action` | 改值、选中文字、调用元素自带的动作 |
 | `activate_app` | 需要时把应用切到前台 |
-| `run_actions` | 一次调用最多执行 16 个动作，只返回最后的状态 |
+| `run_actions` | 一次调用最多执行 16 个动作，只返回最后的状态（macOS 在 Swift 进程内直跑，支持语义 `target` 匹配 / `MACRO_DRIFT` 漂移停机和内联 `until` 等待） |
+| `wait_for_change` | 在 macOS 本地有界等待文本、控件、弹窗或画面变化（`AXObserver` + `160×120` 帧门控，可随时取消） |
 | `agent_desktop` | 打开、查看或关闭 agent 桌面 |
 
-`select_text` 只在 macOS 和 Linux 上有。Linux 没有 `agent_desktop`。
+`select_text` 只在 macOS 和 Linux 上有。`wait_for_change` 只在 macOS 上有。Linux 没有 `agent_desktop`。
 
 每次输入前都要先读一次同一个应用；出错时，错误信息以固定的错误码开头，比如 `STOPPED_BY_PERSON`。完整说明见 [Tools](docs/tools.md) 和[引擎契约](docs/independent-engine-contract.md)。
 
@@ -177,7 +178,7 @@ OpenCU 是给人用的刹车，不是沙箱：agent 操作的应用和你共用�
 - **Windows：** 安装包没有签名，SmartScreen 或 Defender 可能会提示。不在 agent 桌面里时，输入走前台。
 - **Linux：** 只支持 X11，Wayland 会被拒绝。输入走前台。
 - **Android：** 预览版，只在一台手机（OPPO PGBM10，Android 14）上测过。要在电脑上经 adb 运行；npm 包只能装在 Apple 芯片的 Mac 上，其他电脑要从源码构建。手机端 App 可选，只用来显示状态、预览和停止。
-- Blender 这类自绘界面的应用，以及台前调度侧栏里的窗口，需要在前台操作。
+- Blender 这类自绘界面的应用，以及台前调度侧栏里的窗口，默认需要在前台操作（`BACKGROUND_INPUT_UNSUPPORTED`）。仅在已授权移入 macOS `agent_desktop` 的自绘窗口内，才开放受保护的后台输入并启用 `OPAQUE_FOCUS_STOLE` 抢焦熔断（中文输入建议使用 `paste`）。
 
 完整清单和实测数据见 [Limitations](docs/limitations.md)（英文）。
 

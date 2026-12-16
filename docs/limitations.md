@@ -55,9 +55,12 @@ the evidence files linked below.
   and unsupported Windows editions remain unmeasured. This is UI
   isolation, not a security sandbox.
 - **macOS agent desktop.** A watch-only virtual monitor in the same macOS session,
-  not a Windows-style separate session. Each window move needs local consent;
-  background-capable windows only. Blender and other opaque/foreground-only apps
-  retain `BACKGROUND_INPUT_UNSUPPORTED`. App launch may appear on your display
+  not a Windows-style separate session. Each window move needs local consent.
+  Background-capable windows work as usual; custom-drawn (opaque) windows admitted
+  into `agent_desktop` gain guarded background input with `BackgroundFocus`,
+  key-window priming and the `OPAQUE_FOCUS_STOLE` circuit breaker (see below), while
+  opaque windows outside `agent_desktop` retain `BACKGROUND_INPUT_UNSUPPORTED`.
+  App launch may appear on your display
   first. Creating the display can push an on-stage window into the Stage Manager
   strip. External monitors are untested; unsupported layouts are refused. The
   owner passed all seven product checks on 2026-10-21 on macOS 26.6 with one
@@ -66,7 +69,10 @@ the evidence files linked below.
   The final 0.5.0 build passed the eight checks of the ordinary-window version on
   2026-10-22, driven through Accessibility on OpenCU's own controls
   ([evidence](../evidence/opencu-macos-agent-desktop-2026-10-22.json)).
-  This does not establish other display layouts.
+  Full 8-check `node scripts/verify-agent-desktop-mac.mjs --owner-present`
+  acceptance remains owner-attended (it requires Stage Manager, physical pointer
+  activity and manual 60-second consent card clicks). This does not establish
+  other display layouts.
 - **Stage Manager.** A window in the Stage Manager strip cannot become the key
   window: many commands are disabled, Chromium stops rendering its pages, and a
   screenshot may show only the thumbnail. Reading and indexed actions still work.
@@ -76,11 +82,25 @@ the evidence files linked below.
   does not help custom-drawn apps.
 - A Chromium window that is fully covered by other windows also stops rendering
   its pages.
-- **Custom-drawn apps** such as Blender read the real mouse position and raise
-  themselves when they become key. OpenCU refuses background input to windows
-  that expose only title-bar controls (`BACKGROUND_INPUT_UNSUPPORTED`). Use such
-  apps in the foreground, and only while nobody touches the mouse: their
-  shortcuts act on whatever is under the real pointer.
+- **Custom-drawn (opaque) apps** expose only title-bar controls in Accessibility.
+  - **Outside `agent_desktop`:** OpenCU fails closed and refuses background pointer
+    and keyboard input (`BACKGROUND_INPUT_UNSUPPORTED`). Apps such as Blender that
+    read the real pointer still need the foreground while nobody touches the mouse.
+  - **Inside an admitted `agent_desktop` window:** background coordinate pointer,
+    scroll, keyboard and paste input are enabled with enforced `BackgroundFocus`,
+    one-time off-bounds key-window priming (`primeOpaqueKeyWindow`, bypassing
+    `acceptsFirstMouse:` in Qt/custom views), and an active `OPAQUE_FOCUS_STOLE`
+    circuit breaker.
+  - **Honest limits of guarded opaque opt-in:**
+    1. Qt modal dialogs and pop-out windows are handled via reactive focus-steal
+       detection, foreground restoration and a permanent per-session
+       `OPAQUE_FOCUS_STOLE` latch rather than kernel-level focus prevention.
+    2. The one-time off-bounds key-window prime can dismiss an already-open
+       transient popup or dropdown.
+    3. Live Chinese Pinyin IME composition in background Qt windows remains
+       unverified; use `paste` for CJK text.
+    4. Because custom-drawn controls are invisible to Accessibility, rely on fresh
+       screenshots (`1x` JPEG or `lossless: true` / `region` crop) to verify input.
 - **System Open/Save panels** run in a separate process. While the app is in the
   background, keyboard and coordinate input to them is refused
   (`BACKGROUND_REMOTE_FOCUS`); `set_value` and exposed press actions still work.
@@ -89,7 +109,12 @@ the evidence files linked below.
 
 ## App coverage
 
-- Accepted: the 18-check AppKit fixture suite and typing in TextEdit. Observed in
+- Accepted: the 22-check AppKit background GUI fixture suite (covering 1× JPEG,
+  2× lossless PNG, 0 px ROI crop clicks, native `run_actions` semantic targets /
+  `MACRO_DRIFT`, `wait_for_change`, menus, file panels and windowless transitions)
+  on both Pure-Swift and Node fallback, a disposable custom-drawn opaque fixture
+  (admitted key-window prime, CJK paste + clipboard restore, and hostile
+  `OPAQUE_FOCUS_STOLE` latch), and typing in TextEdit. Observed in
   real use: a five-slide Keynote deck built from Keynote's own Space, a web task
   in a disposable Chrome profile (with occluded-window throttling disabled to
   emulate a visible window), reading VS Code, and a Blender model built in the
@@ -138,9 +163,10 @@ the evidence files linked below.
   [Stopping it](macos.md#stopping-it).
 - `paste` temporarily replaces the clipboard and restores it afterwards, unless
   another app changed it meanwhile.
-- The title-bar badge shows up to 16 characters of text being typed or pasted
-  (only a character count in password fields). It is visible in screen
-  recordings and screen sharing.
+- Decorative macOS presence overlays (agent cursor, swarm animations and the
+  title-bar text badge) were removed to cut overhead and avoid echoing typed or
+  pasted text in screen recordings; the menu-bar **Stop** button and
+  `STOPPED_BY_PERSON` latch remain intact.
 - While connected, OpenCU turns on `AXEnhancedUserInterface` in Chrome-family
   browsers so their pages are readable. This slows window moves by window
   managers; OpenCU turns it off again on disconnect.

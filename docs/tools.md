@@ -2,16 +2,34 @@
 
 `list_apps`, `get_app_state`, `activate_app`, `click`, `drag`, `press_key`,
 `type_text`, `paste`, `scroll`, `set_value`, `select_text`,
-`perform_secondary_action`, `run_actions` and `agent_desktop`. `select_text` is macOS
-and Linux only; Linux has no `agent_desktop`.
+`perform_secondary_action`, `run_actions`, `wait_for_change` and `agent_desktop`.
+`select_text` is macOS and Linux only; `wait_for_change` is macOS only; Linux has
+no `agent_desktop`.
 
-Start with `get_app_state`. It takes a bundle identifier, app name or `.app`
-path, launches the app in the background if needed, and returns indexed
-Accessibility elements, plus a window PNG with `includeScreenshot: true`. Input
-tools require a preceding observation of the same app and return the updated
-state. Coordinates refer to the latest screenshot. `run_actions` runs up to 16
-known actions and returns one final state. `activate_app` brings the target to
-the front when a step needs it.
+Start with `get_app_state`. It takes a bundle identifier, app name, `.app` path
+or `pid:<pid>` (macOS), launches the app in the background if needed, and returns
+indexed Accessibility elements, plus a screenshot when `includeScreenshot: true`.
+On macOS, screenshots default to GPU-scaled `1x / <=1280px` JPEG (q=80); pass
+`lossless: true` for full-resolution 2× PNG or `region: { x, y, width, height }`
+(normalized `[0, 1]` or window-local points) for a zero-drift cropped ROI on
+`get_app_state`, `activate_app`, `run_actions` and `wait_for_change`. Input tools
+require a preceding observation of the same app and return the updated state.
+Coordinates refer to the latest screenshot (validated strictly against PNG or
+JPEG SOF0/SOF2 dimensions). `activate_app` brings the target to the front when a
+step needs it.
+
+`run_actions` runs up to 16 known actions and returns one final state. On macOS
+it executes in-process inside the native Swift engine with zero per-step IPC and
+supports optional semantic targets `target: { role?, title?, identifier? }`
+(failing closed with `MACRO_DRIFT` when missing, disabled or ambiguous) plus
+per-step inline `until` local wait predicates.
+
+`wait_for_change` (macOS only) waits locally inside the native engine using
+`AXObserver`, bounded scoped polling and a `160×120` luma MAD `FrameGate` before
+returning `{ matched, reason, elapsedMs, deltaSummary }` plus the settled tree.
+Supported predicates: `textAppears`, `textGone`, `elementEnabled`, `elementGone`,
+`newDialog`, `regionChanged`, `regionSettled` and `anyOf`, with bounded
+`timeoutMs` (up to 30000 ms) and MCP cancellation support.
 
 On Windows, zero-size elements are omitted unless focused, while their children
 remain traversable. Pass `scope: <element index>` on a read, input tool or batch

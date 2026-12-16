@@ -19,8 +19,14 @@ a handful of real tasks. Read [Limitations](limitations.md) before relying on it
 - **Holds its own permissions.** You grant Accessibility and Screen Recording to
   OpenCU once. Whichever agent starts it, macOS attributes the work to OpenCU,
   not to your terminal or agent app.
-- **Shows what it is doing.** A V-shaped agent cursor, a badge in the target's
-  title bar describing the current action, and a V in the menu bar with **Stop**.
+- **Minimal, reliable safety chrome.** A V in the menu bar with **Stop** (and
+  permanent `STOPPED_BY_PERSON` latch) appears while an agent is active. Decorative
+  pointer overlays, swarm animations and title-bar badges were removed.
+- **Fast capture and local waits.** Screenshots default to `1x / <=1280px` JPEG
+  (q=80) with `lossless: true` PNG opt-in and `region` ROI crops (0 px coordinate
+  drift). `wait_for_change` waits locally via `AXObserver`, scoped polling and a
+  `160×120` luma `FrameGate`, and `run_actions` runs batches in-Swift with optional
+  semantic `target` matching (`MACRO_DRIFT`) and inline `until` waits.
 - **Reads menus without opening them**, and reads web content in Chrome-family
   browsers and Electron apps.
 
@@ -61,7 +67,9 @@ does not perform either step automatically.
 
 - Apple silicon Mac with macOS 14 or later. Developed on macOS 26.6 and also run
   on 15.6 in a VM; macOS 14 itself has not been tested.
-- Node.js 22+. A source build also needs Apple's Command Line Tools.
+- Standalone `--pure-swift` archives need no Node.js runtime (`opencu-engine mcp`
+  serves MCP directly over stdio). npm installs and the `OPENCU_USE_NODE=1`
+  fallback require Node.js 22+. A source build needs Apple's Command Line Tools.
 
 ## Install
 
@@ -105,9 +113,14 @@ OpenCU, the setup window opens once by itself, without taking the foreground.
 
 ## How it runs
 
-OpenCU opens no network port. Each connection starts its own engine worker as a
-launchd job, talking to the client over an authenticated local socket. The worker
-exits when the client disconnects.
+OpenCU opens no network port. By default on macOS, `bin/opencu` execs the single
+Pure-Swift binary `OpenCU.app/Contents/MacOS/opencu-engine mcp` directly (set
+`OPENCU_USE_NODE=1` to run the Node.js `src/server.mjs` fallback). On the first
+tool call that needs desktop access, the frontend lazily launches its own
+self-responsible engine worker as a `launchd` job over an authenticated local
+socket, and the worker exits when the client disconnects. To build a standalone
+zero-Node archive, run `python3 scripts/package-opencu.py --pure-swift` and verify
+it offline with `python3 scripts/verify-release.py --pure-swift`.
 
 The pi coding agent can load OpenCU as an extension (tested with pi 0.83):
 `pi -e ./adapters/pi/opencu.ts`. See the [pi adapter guide](../adapters/pi/README.md).
@@ -131,9 +144,6 @@ with no tool calls for 5 minutes stops itself the same way.
 Stop does not undo delivered input and applies to its connection. Agents must
 never reconnect around it without permission. It is a person-facing brake, not a
 barrier against another local client or automation running as the same user.
-
-The cursor hides three seconds after the last pointer action and the badge three
-seconds after the last call. Neither appears in OpenCU's own screenshots.
 
 ## Agent desktop
 
@@ -163,8 +173,8 @@ it can be resized, minimized, made full screen, kept on top with the pin button,
 switched to a picture-only clean view; its title bar returns on hover. Until then
 its buttons are hidden from assistive technologies too; the menu-bar Stop remains. The picture
 follows the window's size up to the virtual monitor's own pixels; the agent's
-screenshots are captured separately and do not depend on it. The host, consent card,
-Stop controls and activity badges follow the first preferred system language:
+screenshots are captured separately and do not depend on it. The host, consent card
+and Stop controls follow the first preferred system language:
 Simplified Chinese for zh-Hans/zh-CN/zh-SG, English otherwise. MCP text and error
 codes stay English; Windows host text stays English in this release.
 Start moves no app window.
@@ -226,6 +236,18 @@ A later explicit read may ask again; there is no automatic retry. If restoring t
 window fails, cleanup fails rather than losing its recovery record. An interrupted
 start fails cleanly and removes its display. One agent display
 per GUI session; another connection receives `AGENT_DISPLAY_BUSY`.
+
+Custom-drawn (opaque) windows that expose only title-bar controls in Accessibility
+remain refused outside `agent_desktop` (`BACKGROUND_INPUT_UNSUPPORTED`). Once
+explicitly admitted onto the agent desktop, background coordinate clicks, drags,
+scrolls, keyboard input and paste are unlocked with enforced `BackgroundFocus`,
+one-time off-bounds key-window priming (`primeOpaqueKeyWindow`, bypassing Qt
+`acceptsFirstMouse:`), and an active `OPAQUE_FOCUS_STOLE` circuit breaker that
+restores the prior foreground app and permanently latches background input off
+for that app in the session if it steals focus. Honest limits: Qt modal/pop-out
+windows rely on reactive latch recovery rather than kernel focus prevention, the
+one-time key-window prime can dismiss an already-open transient popup, and live
+Chinese Pinyin IME in background Qt windows is unverified (use `paste` for CJK).
 
 On an authorized idle Mac, the owner can run the fixture-only acceptance:
 
