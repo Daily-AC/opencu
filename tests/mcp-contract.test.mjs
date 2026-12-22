@@ -207,7 +207,7 @@ async function spawnTarget(t, target, fixture, extraSwiftArgs = []) {
   const nodeRoot = path.join(fixture.dir, 'node-root');
   await cp(path.join(root, 'src'), path.join(nodeRoot, 'src'), { recursive: true });
   await symlink(path.join(root, 'node_modules'), path.join(nodeRoot, 'node_modules'), 'dir');
-  await writeFile(path.join(nodeRoot, 'package.json'), JSON.stringify({ type: 'module', version: '0.9.2' }));
+  await writeFile(path.join(nodeRoot, 'package.json'), JSON.stringify({ type: 'module', version: '0.9.3' }));
   const engineSlot = path.join(nodeRoot, '.build/OpenCU.app/Contents/MacOS/opencu-engine');
   await mkdir(path.dirname(engineSlot), { recursive: true });
   await symlink(fixture.backendPath, engineSlot);

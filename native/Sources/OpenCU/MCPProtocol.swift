@@ -24,7 +24,7 @@ enum MCPProtocol {
         if let bundled = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String, !bundled.isEmpty {
             return bundled
         }
-        return "0.9.2"
+        return "0.9.3"
     }
 
     /// Compact macOS instructions matching `src/server.mjs` (Darwin) 1-to-1.
