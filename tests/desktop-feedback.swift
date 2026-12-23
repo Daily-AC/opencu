@@ -141,6 +141,19 @@ struct DesktopFeedbackChecks {
                                        now: Double(i + 2), reduceMotion: false)
             let rect = badge(drag, Double(i + 2))
             precondition((rect.maxX < CGFloat(x + 40)) == (i < 5), "Do not alternate sides at an edge")
+            precondition(rect.maxY == image.minY + 125, "A drag label stays between the heading and scale")
+        }
+        // Move both ways through the top constraint. There must be no vertical
+        // flip, even with the clean-view title bar covering part of the image.
+        for (i, y) in [64, 49, 43, 37, 25, 21, 37, 43, 49, 64].enumerated() {
+            let t = Double(i + 12)
+            let drag = DesktopFeedback(.drag, point: point(i < 5 ? 3 : 397, CGFloat(y)), display: display,
+                                       previous: nil, now: t, reduceMotion: false)
+            let rect = badge(drag, t)
+            let tip = DesktopFeedback.point(drag.target!, in: image)
+            precondition(rect.minY == max(36, tip.y - size.height))
+            let clearance = max(rect.minX - tip.x, tip.x - rect.maxX)
+            precondition(abs(clearance - hypot(11, 13)) < 0.001, "Preserve lateral clearance even when clamped")
         }
         let typing = DesktopFeedback(.type, point: point(70, 70), display: display, previous: tap, now: 9, reduceMotion: false)
         let key = badge(typing, 9)

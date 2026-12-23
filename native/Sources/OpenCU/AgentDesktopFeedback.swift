@@ -131,13 +131,17 @@ struct DesktopBadgePlacement {
         let landing = DesktopFeedback.point(destination, in: picture)
         let sameFlight = flight == feedback.began
         flight = feedback.began
-        let dx: CGFloat = 11, dy: CGFloat = 13
+        // Drag alongside the track, between its heading and scale. Preserve the
+        // diagonal clearance horizontally and slide against the top if needed.
+        let dragging = feedback.action == .drag
+        let dx: CGFloat = dragging ? hypot(11, 13) : 11
+        let dy: CGFloat = dragging ? 0 : 13
         func reverse(_ flipped: Bool, _ forward: CGFloat, _ backward: CGFloat, _ space: CGFloat) -> Bool {
             if backward < space { return false }
             return forward < space || (flipped && (sameFlight || forward < space + 12))
         }
         let l = reverse(left, safe.maxX - tip.x, tip.x - safe.minX, size.width + dx)
-        let a = reverse(above, safe.maxY - tip.y, tip.y - safe.minY, size.height + dy)
+        let a = dragging || reverse(above, safe.maxY - tip.y, tip.y - safe.minY, size.height + dy)
         for (onLeft, onTop) in [(l, a), (!l, a), (l, !a), (!l, !a)] {
             let x = tip.x + (onLeft ? -size.width - dx : dx)
             let y = tip.y + (onTop ? -size.height - dy : dy)
