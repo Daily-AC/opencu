@@ -95,17 +95,6 @@ struct DesktopFeedback {
         CGPoint(x: picture.minX + picture.width * fraction.x, y: picture.minY + picture.height * fraction.y)
     }
 
-    /// A single status in the upper right. Reserve the adjacent slot only when
-    /// the action would land underneath it, never attach text to a moving cursor.
-    func badge(size: CGSize, in picture: CGRect, below titleBar: CGFloat = 0) -> CGRect {
-        var rect = CGRect(x: picture.maxX - size.width - 10, y: max(picture.minY, titleBar) + 10,
-                          width: size.width, height: size.height)
-        if let target, rect.insetBy(dx: -22, dy: -22).contains(Self.point(target, in: picture)) {
-            rect.origin.x = max(picture.minX + 6, rect.minX - rect.width - 44)
-        }
-        return rect
-    }
-
     /// Point the wings inward at edges. The tip is always the exact screen point.
     static func markTransform(tip: CGPoint, side: CGFloat, in picture: CGRect) -> AffineTransform {
         AffineTransform(m11: tip.x + side + 2 > picture.maxX ? -1 : 1, m12: 0,
@@ -118,5 +107,55 @@ struct DesktopFeedback {
         let scale = min(bounds.width / size.width, bounds.height / size.height)
         let w = size.width * scale, h = size.height * scale
         return CGRect(x: bounds.midX - w / 2, y: bounds.midY - h / 2, width: w, height: h)
+    }
+}
+
+/// Position one category label in preview points. Keep a chosen side through a
+/// flight (including release), and use extra clearance to switch back near edges.
+struct DesktopBadgePlacement {
+    private var left = false
+    private var above = false
+    private var flight: TimeInterval?
+
+    mutating func frame(size: CGSize, in picture: CGRect, below titleBar: CGFloat,
+                        feedback: DesktopFeedback, at time: TimeInterval) -> CGRect? {
+        let top = max(picture.minY, titleBar)
+        let safe = CGRect(x: picture.minX, y: top, width: picture.width,
+                          height: max(0, picture.maxY - top)).insetBy(dx: 4, dy: 4)
+        guard safe.width >= size.width, safe.height >= size.height else { return nil }
+        guard let position = feedback.position(at: time), let destination = feedback.target else {
+            self = DesktopBadgePlacement()
+            return CGRect(x: safe.maxX - size.width, y: safe.minY, width: size.width, height: size.height)
+        }
+        let tip = DesktopFeedback.point(position, in: picture)
+        let landing = DesktopFeedback.point(destination, in: picture)
+        let sameFlight = flight == feedback.began
+        flight = feedback.began
+        let dx: CGFloat = 11, dy: CGFloat = 13
+        func reverse(_ flipped: Bool, _ forward: CGFloat, _ backward: CGFloat, _ space: CGFloat) -> Bool {
+            if backward < space { return false }
+            return forward < space || (flipped && (sameFlight || forward < space + 12))
+        }
+        let l = reverse(left, safe.maxX - tip.x, tip.x - safe.minX, size.width + dx)
+        let a = reverse(above, safe.maxY - tip.y, tip.y - safe.minY, size.height + dy)
+        for (onLeft, onTop) in [(l, a), (!l, a), (l, !a), (!l, !a)] {
+            let x = tip.x + (onLeft ? -size.width - dx : dx)
+            let y = tip.y + (onTop ? -size.height - dy : dy)
+            let rect = CGRect(x: min(safe.maxX - size.width, max(safe.minX, x)),
+                              y: min(safe.maxY - size.height, max(safe.minY, y)),
+                              width: size.width, height: size.height)
+            // An early release paints its ring at the real endpoint while the
+            // displayed tip is still catching up. Keep both locations clear.
+            func clears(_ p: CGPoint) -> Bool {
+                let xGap = max(0, rect.minX - p.x, p.x - rect.maxX)
+                let yGap = max(0, rect.minY - p.y, p.y - rect.maxY)
+                return hypot(xGap, yGap) >= 16
+            }
+            guard clears(tip), clears(landing) else { continue }
+            left = onLeft; above = onTop
+            return rect
+        }
+        // No safe space in an unusually tiny crop: prefer the exact pointer.
+        return nil
     }
 }

@@ -174,6 +174,8 @@ final class Engine {
             try requireAllowed(method, screenshot: screenshot)
             return value
         } catch {
+            // A rejected target or stale observation can fail before input.perform.
+            if PresenceState.inputMethods.contains(method) { desktopOwner?.clearActivity() }
             try requireAllowed(method, screenshot: screenshot)
             if error is CancellationError, let pause = activeInterruption { throw pause }
             let failure = error as? OpenCUError ?? OpenCUError("ENGINE_ERROR", error.localizedDescription)

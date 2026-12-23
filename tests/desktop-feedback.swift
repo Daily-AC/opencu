@@ -88,9 +88,11 @@ struct DesktopFeedbackChecks {
                                   previous: nil, now: 1, reduceMotion: false)
         for bounds in [square, wide] {
             let image = DesktopFeedback.picture(size: display.size, in: bounds)
-            let badge = top.badge(size: CGSize(width: 72, height: 24), in: image, below: 32)
+            var layout = DesktopBadgePlacement()
+            let badge = layout.frame(size: CGSize(width: 72, height: 24), in: image, below: 32,
+                                     feedback: top, at: 1)!
             precondition(image.contains(badge) && badge.minY >= 32)
-            precondition(!badge.insetBy(dx: -18, dy: -18).contains(DesktopFeedback.point(top.target!, in: image)))
+            precondition(badge.maxX < DesktopFeedback.point(top.target!, in: image).x)
             for x in [image.minX + 1, image.maxX - 1] {
                 for y in [image.minY + 1, image.maxY - 1] {
                     let tip = CGPoint(x: x, y: y)
@@ -100,7 +102,51 @@ struct DesktopFeedbackChecks {
                 }
             }
         }
-        print("Desktop preference, revocation, contact/release, interruption, fade, edge and resize checks passed")
+        checkBadgePlacement()
+        print("Desktop preference, revocation, contact/release, interruption, fade, badge tracking, edge and resize checks passed")
+    }
+
+    static func checkBadgePlacement() {
+        let display = CGRect(x: -1400, y: 900, width: 1600, height: 1000)
+        let image = CGRect(x: 40, y: 12, width: 400, height: 250)
+        let size = CGSize(width: 36, height: 19)
+        var layout = DesktopBadgePlacement()
+        func point(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+            CGPoint(x: display.minX + x * 4, y: display.minY + y * 4)
+        }
+        func distance(_ rect: CGRect, _ p: CGPoint) -> CGFloat {
+            hypot(max(0, p.x - rect.maxX, rect.minX - p.x), max(0, p.y - rect.maxY, rect.minY - p.y))
+        }
+        func badge(_ event: DesktopFeedback, _ time: Double) -> CGRect {
+            let rect = layout.frame(size: size, in: image, below: 32, feedback: event, at: time)!
+            precondition(image.contains(rect) && rect.minY >= 32)
+            if let pos = event.position(at: time), let target = event.target {
+                let gap = distance(rect, DesktopFeedback.point(pos, in: image))
+                precondition((16...21).contains(gap), "Label must accompany the drawn tip, including mid-flight")
+                precondition(distance(rect, DesktopFeedback.point(target, in: image)) >= 16, "Keep the actual click ring clear")
+            }
+            return rect
+        }
+        let start = DesktopFeedback(.click, point: point(70, 70), display: display, previous: nil, now: 1, reduceMotion: false)
+        let rect = badge(start, 1)
+        precondition(rect.minX > 110 && rect.minY > 82, "Default to the lower right")
+        let tap = DesktopFeedback(.click, point: point(396, 246), display: display, previous: start, now: 1.1, reduceMotion: false)
+        for i in 0...20 { _ = badge(tap, 1.1 + Double(i) * 0.01) }
+        let corner = badge(tap, 1.4)
+        precondition(corner.maxX < 436 && corner.maxY < 258)
+        let reverse = DesktopFeedback(.press, point: point(20, 42), display: display, previous: tap, now: 1.18, reduceMotion: false)
+        for i in 0...20 { _ = badge(reverse, 1.18 + Double(i) * 0.01) }
+        for (i, x) in [352, 348, 351, 345, 352, 326].enumerated() {
+            let drag = DesktopFeedback(.drag, point: point(CGFloat(x), 125), display: display, previous: nil,
+                                       now: Double(i + 2), reduceMotion: false)
+            let rect = badge(drag, Double(i + 2))
+            precondition((rect.maxX < CGFloat(x + 40)) == (i < 5), "Do not alternate sides at an edge")
+        }
+        let typing = DesktopFeedback(.type, point: point(70, 70), display: display, previous: tap, now: 9, reduceMotion: false)
+        let key = badge(typing, 9)
+        precondition(typing.target == nil && key.maxX > image.maxX - 12 && key.minY <= 44)
+        precondition(layout.frame(size: size, in: CGRect(x: 0, y: 0, width: 20, height: 10),
+                                  below: 0, feedback: tap, at: 1.2) == nil)
     }
 
     static func domain(_ id: UUID) -> WindowMovePreference {

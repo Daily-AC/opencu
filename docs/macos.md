@@ -200,13 +200,14 @@ input eligibility, host approvals or a previous refusal.
 The preview briefly marks input sent by OpenCU. Its pointer moves on mouse-down,
 contracts while pressed and follows actual drag samples. After release a short
 ring marks the actual target, even if the pointer is still moving. At the edges
-the pointer faces inward. A single action label in the upper right leaves room
-for targets in that corner. A new action interrupts the previous animation.
-Reduce Motion disables travel, scaling and ring expansion. AX
-actions without a pointer and keyboard actions show only a category, never a
-text value, key name or clipboard content. These marks stay in the preview, even
-in clean view. They do not move your cursor or appear in agent screenshots. Check
-the app's state to verify the result of an action.
+the pointer faces inward. One short action label travels with the visible tip,
+usually just below and to its right. It switches sides to stay inside the
+picture and clear of the tip and click location. A new action interrupts the
+previous animation. Reduce Motion disables travel, scaling and ring expansion.
+Keyboard and coordinate-free AX actions show just the category in the upper
+right, with no pointer, text value, key name or clipboard content. These marks
+stay in the preview, even in clean view. They do not move your cursor or appear
+in agent screenshots. Check the app's state to verify the result of an action.
 
 A new window already on the agent display can inherit admission from an admitted
 window of the same process; OpenCU does not move it and records no return frame.
