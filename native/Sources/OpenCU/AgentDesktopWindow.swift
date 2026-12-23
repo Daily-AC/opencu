@@ -32,12 +32,15 @@ final class AgentDesktopWindow: NSObject, NSWindowDelegate {
     private let defaults = UserDefaults.standard
     private var window: NSWindow?
     private let image = NSImageView()
+    let activity = AgentDesktopActivityView()
     private lazy var message = NSTextField(wrappingLabelWithString: strings.text(AgentDesktopStatusText.starting.rawValue))
+    private lazy var moves = WindowMoveControl(strings: strings)
     private lazy var allow = FirstMouseButton(title: strings.text("Move once"), target: nil, action: nil)
     private lazy var decline = FirstMouseButton(title: strings.text("Keep here"), target: nil, action: nil)
     private lazy var pin = symbolButton(strings.text("Keep on top"), #selector(togglePin))
     private lazy var clean = symbolButton(strings.text("Clean view"), #selector(toggleClean))
     private let bar = NSStackView()
+    private let controls = NSStackView()
     /// Title-bar backing shown on hover in the clean view. A subview, so showing it does
     /// not rebuild the title bar or its tracking areas (toggling transparency flickered).
     private let shade = NSVisualEffectView()
@@ -75,6 +78,12 @@ final class AgentDesktopWindow: NSObject, NSWindowDelegate {
         window.setFrameAutosaveName(Self.frameName)
         window.delegate = self
         image.imageScaling = .scaleProportionallyUpOrDown
+        image.toolTip = strings.text(AgentDesktopStatusText.watchOnly.rawValue)
+        activity.frame = image.bounds
+        activity.autoresizingMask = [.width, .height]
+        activity.wantsLayer = true
+        activity.setAccessibilityElement(false)
+        image.addSubview(activity)
         for orientation in [NSLayoutConstraint.Orientation.horizontal, .vertical] {
             image.setContentHuggingPriority(.init(1), for: orientation)
             image.setContentCompressionResistancePriority(.init(1), for: orientation)
@@ -86,7 +95,9 @@ final class AgentDesktopWindow: NSObject, NSWindowDelegate {
         let stop = FirstMouseButton(title: strings.text("Stop"), target: self, action: #selector(stop))
         let buttons = NSStackView(views: [allow, decline, stop])
         buttons.orientation = .horizontal
-        bar.setViews([message, buttons], in: .top)
+        controls.setViews([moves, buttons], in: .leading)
+        controls.spacing = 8
+        bar.setViews([message, controls], in: .top)
         bar.orientation = .vertical; bar.alignment = .leading; bar.spacing = 8
         bar.edgeInsets = NSEdgeInsets(top: 10, left: 16, bottom: 12, right: 16)
         bar.setContentCompressionResistancePriority(.required, for: .vertical)
@@ -111,14 +122,15 @@ final class AgentDesktopWindow: NSObject, NSWindowDelegate {
             shade.trailingAnchor.constraint(equalTo: content.trailingAnchor),
             shade.topAnchor.constraint(equalTo: content.topAnchor),
             shade.bottomAnchor.constraint(equalTo: guide.topAnchor),
+            controls.widthAnchor.constraint(equalTo: bar.widthAnchor, constant: -32),
             bar.widthAnchor.constraint(equalTo: stack.widthAnchor),
         ])
-        let controls = NSStackView(views: [pin, clean])
-        controls.spacing = 6
-        controls.edgeInsets = NSEdgeInsets(top: 0, left: 0, bottom: 0, right: 10)
-        controls.frame = NSRect(origin: .zero, size: controls.fittingSize)
+        let titleControls = NSStackView(views: [pin, clean])
+        titleControls.spacing = 6
+        titleControls.edgeInsets = NSEdgeInsets(top: 0, left: 0, bottom: 0, right: 10)
+        titleControls.frame = NSRect(origin: .zero, size: titleControls.fittingSize)
         let accessory = NSTitlebarAccessoryViewController()
-        accessory.view = controls
+        accessory.view = titleControls
         accessory.layoutAttribute = .trailing
         window.addTitlebarAccessoryViewController(accessory)
         self.accessory = accessory
@@ -139,9 +151,14 @@ final class AgentDesktopWindow: NSObject, NSWindowDelegate {
         image.image = NSImage(cgImage: frame, size: .zero)
         if first && cleanActive { applyClean() } // Fit the clean view once the picture's shape is known.
     }
-    func clearFrame() { image.image = nil }
-    func status(_ status: AgentDesktopStatusText) { if decision == nil { setMessage(strings.text(status.rawValue)) } }
+    func clearFrame() { activity.clear(); image.image = nil }
+    func status(_ status: AgentDesktopStatusText) {
+        moves.refresh()
+        if decision == nil { setMessage(status == .watchOnly ? "" : strings.text(status.rawValue)) }
+    }
     func ask(_ proposal: AgentDisplay.Proposal, answer: @escaping (Bool) -> Void) {
+        activity.clear()
+        moves.refresh(force: true)
         decision = answer
         let title = proposal.title == "Untitled window" ? strings.text("Untitled window")
             : String(proposal.title.replacingOccurrences(of: "\n", with: " ").prefix(80))
@@ -161,20 +178,29 @@ final class AgentDesktopWindow: NSObject, NSWindowDelegate {
         setMessage(strings.text(AgentDesktopStatusText.waiting.rawValue))
     }
     private func setMessage(_ text: String) {
+        message.isHidden = text.isEmpty
         message.stringValue = text
         // Consent must not lose its return/ownership terms to a cutoff when
         // localized wording or an application/window name wraps.
         guard let window, !bar.isHidden else { return }
-        message.preferredMaxLayoutWidth = window.contentLayoutRect.width - 32
+        layoutControls(window)
         let needed = bar.fittingSize.height + 120 + (window.frame.height - window.contentLayoutRect.height)
         guard !window.styleMask.contains(.fullScreen), window.frame.height < needed else { return }
         var frame = window.frame
         frame.origin.y -= needed - frame.height; frame.size.height = needed
         window.setFrame(frame, display: true)
     }
+    private func layoutControls(_ window: NSWindow) {
+        let width = window.contentLayoutRect.width - 32
+        message.preferredMaxLayoutWidth = width
+        let stacked = decision != nil || width < 350
+        controls.orientation = stacked ? .vertical : .horizontal
+        controls.alignment = stacked ? .leading : .centerY
+        moves.preferredWidth = stacked ? width : width - 80
+    }
     func windowDidResize(_ notification: Notification) {
         guard let window else { return }
-        message.preferredMaxLayoutWidth = window.contentLayoutRect.width - 32
+        layoutControls(window)
         if !window.inLiveResize { reportPictureSize() } // Includes zoom and full-screen transitions.
     }
     func windowDidEndLiveResize(_ notification: Notification) { reportPictureSize() }

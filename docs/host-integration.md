@@ -280,7 +280,11 @@ continuing. Preview uses the existing Screen Recording grant
 and independently verified worker responsibility.
 
 Only explicit `get_app_state` may show a local 60-second per-window Move once / Keep
-here card. Agent arguments cannot approve it. A decline/expiry returns text-only
+here card. Agent arguments cannot approve it. A person may enable **Always allow
+moves to the agent display** in the preview or setup. Workers read this local
+setting for each new move across callers and sessions. It only removes that card
+for ordinary background windows. A pending card still requires a decision.
+Local pointer and action feedback never enters MCP images or the tool response. A decline/expiry returns text-only
 reduced state (`_meta["opencu/agentDesktop"].windowState`); mutations are refused with
 `AGENT_DESKTOP_CONSENT_REQUIRED`. Internal reads and batch final reads never prompt.
 Do not replay an input after consent or after a timeout. A host may cancel the

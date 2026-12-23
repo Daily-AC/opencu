@@ -47,9 +47,15 @@
 "Keep on top" = "Keep on top";
 "Clean view" = "Clean view";
 "Waiting for the agent" = "Waiting for the agent";
-"Watch only · Waiting for an app" = "Watch only · Waiting for an app";
+"Watch only" = "Watch only";
 "Paused while this Mac is locked" = "Paused while this Mac is locked";
 "Input paused for a macOS confirmation" = "Input paused for a macOS confirmation";
 "Untitled window" = "Untitled window";
 "Move ‘%@’ from %@ to the agent desktop? It will return when this desktop closes. The app stays open." = "Move ‘%@’ from %@ to the agent desktop? It will return when this desktop closes. The app stays open.";
 "Allow this window for the agent? ‘%@’ from %@ is already on the agent display. OpenCU will not move or restore it." = "Allow this window for the agent? ‘%@’ from %@ is already on the agent display. OpenCU will not move or restore it.";
+"Always allow moves to the agent display" = "Always allow moves to the agent display";
+"For future moves by all agents, across apps and sessions on this Mac." = "For future moves by all agents, across apps and sessions on this Mac.";
+"Could not save this preference. Check the setting before continuing." = "Could not save this preference. Check the setting before continuing.";
+"Typing" = "Typing";
+"Key press" = "Key press";
+"Paste" = "Paste";

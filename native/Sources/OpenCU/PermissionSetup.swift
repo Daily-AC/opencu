@@ -10,16 +10,18 @@ final class SetupContentView: NSView {
     private let screenButton: NSButton
     private let footer = NSTextField(wrappingLabelWithString: "")
     private let done: NSButton
+    private let moves: WindowMoveControl
     var allowAccessibility: (() -> Void)?
     var allowScreenRecording: (() -> Void)?
     var finish: (() -> Void)?
 
     init(strings: PresenceStrings = PresenceStrings(), status: PermissionStatus) {
         self.strings = strings
+        moves = WindowMoveControl(strings: strings)
         axButton = NSButton(title: strings.text("Allow…"), target: nil, action: nil)
         screenButton = NSButton(title: strings.text("Allow…"), target: nil, action: nil)
         done = NSButton(title: strings.text("Done"), target: nil, action: nil)
-        super.init(frame: NSRect(x: 0, y: 0, width: 500, height: 360))
+        super.init(frame: NSRect(x: 0, y: 0, width: 500, height: 422))
         let icon = NSImageView()
         icon.image = NSApp.applicationIconImage
         icon.translatesAutoresizingMaskIntoConstraints = false
@@ -54,7 +56,7 @@ final class SetupContentView: NSView {
         footer.font = .systemFont(ofSize: 12); footer.textColor = .secondaryLabelColor
         done.bezelStyle = .rounded; done.keyEquivalent = "\r"
         let bottom = NSStackView(views: [footer, NSView(), done]); bottom.orientation = .horizontal
-        let stack = NSStackView(views: [header, divider, ax, screen, bottom])
+        let stack = NSStackView(views: [header, divider, ax, screen, moves, bottom])
         stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 24
         stack.translatesAutoresizingMaskIntoConstraints = false
         addSubview(stack)
@@ -62,7 +64,7 @@ final class SetupContentView: NSView {
                                      stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -28),
                                      stack.topAnchor.constraint(equalTo: topAnchor, constant: 28),
                                      stack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -24)])
-        for view in [header, divider, ax, screen, bottom] {
+        for view in [header, divider, ax, screen, moves, bottom] {
             view.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         }
         intro.widthAnchor.constraint(equalToConstant: 334).isActive = true
@@ -75,6 +77,7 @@ final class SetupContentView: NSView {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
     override func draw(_ dirtyRect: NSRect) { NSColor.windowBackgroundColor.setFill(); bounds.fill() }
     func update(_ status: PermissionStatus) {
+        moves.refresh()
         for (granted, label, button) in [(status.accessibility, axStatus, axButton), (status.screenRecording, screenStatus, screenButton)] {
             label.stringValue = "✓ " + strings.text("Allowed")
             label.textColor = .systemGreen

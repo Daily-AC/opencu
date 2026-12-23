@@ -59,6 +59,7 @@ final class AgentDesktopController {
         state.invalidate(); observedGeneration = nil; observedFrame = nil; onInvalidate?(); event()
     }
     private func transition(_ phase: AgentDesktopPhase) {
+        if phase != .running { clearActivity() }
         state.change(phase); observedGeneration = nil; onInvalidate?(); event()
     }
     private func requireUnlocked(checkDialog: Bool = true) throws {
@@ -150,6 +151,7 @@ final class AgentDesktopController {
                 }
                 self.window.status(.watchOnly)
             } catch let error as OpenCUError where !AgentDesktopAdmissionPolicy.tearsDownDesktop(error.code) {
+                self.clearActivity()
                 self.inputPause = error
                 self.onInputPause?()
                 self.window.status(error.code == "SCREEN_LOCKED" ? .locked : .confirmation)
@@ -164,6 +166,7 @@ final class AgentDesktopController {
         failure = error; transition(.failed); cancelConsent(); onFailure?()
     }
     func latchPersonStop() {
+        clearActivity()
         state.stopByPerson(); failure = AgentDesktopState.stopError
         cancelConsent(); observedGeneration = nil; onInvalidate?(); event()
     }
@@ -215,24 +218,13 @@ final class AgentDesktopController {
             try display.admitWithoutMoving(proposal); observationConsent = "same_process"; return true
         }
         observationConsent = consent.reduced[proposal.key] ?? "outside_display"
-        guard choice != .reduced, let request = try consent.begin(window: proposal.key, now: now) else { return false }
-        invalidate(); consentAnswer = nil
-        window.ask(proposal) { [weak self] approve in
-            guard let self else { return }
-            self.consentAnswer = self.consent.decide(token: request.token, approve: approve, now: self.now)
-        }
-        defer { window.clearConsent() }
+        guard choice != .reduced else { return false }
         do {
-            while consentAnswer == nil {
-                try Task.checkCancellation(); try requireUnlocked(); try state.requireRunning()
-                if now >= request.deadline {
-                    consentAnswer = consent.decide(token: request.token, approve: false, now: now)
-                    break
-                }
-                try await Task.sleep(nanoseconds: 50_000_000)
+            if AgentDesktopAdmissionPolicy.needsCard(choice, allowMoves: WindowMovePreference.local.enabled,
+                                                     ordinaryWindow: display.ordinaryBackgroundWindow(proposal)) {
+                guard try await askForConsent(proposal) else { return false }
             }
             try Task.checkCancellation(); try requireUnlocked(); try state.requireRunning()
-            guard consentAnswer == true else { observationConsent = consent.reduced[proposal.key] ?? "cancelled"; return false }
             try display.validateProposal(proposal)
             moving = true
             defer { moving = false }
@@ -262,6 +254,26 @@ final class AgentDesktopController {
             consent.cancel(); throw error
         }
     }
+    private func askForConsent(_ proposal: AgentDisplay.Proposal) async throws -> Bool {
+        guard let request = try consent.begin(window: proposal.key, now: now) else { return false }
+        invalidate(); consentAnswer = nil
+        window.ask(proposal) { [weak self] approve in
+            guard let self else { return }
+            self.consentAnswer = self.consent.decide(token: request.token, approve: approve, now: self.now)
+        }
+        defer { window.clearConsent() }
+        while consentAnswer == nil {
+            try Task.checkCancellation(); try requireUnlocked(); try state.requireRunning()
+            if now >= request.deadline {
+                consentAnswer = consent.decide(token: request.token, approve: false, now: now)
+                break
+            }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        try Task.checkCancellation(); try requireUnlocked(); try state.requireRunning()
+        guard consentAnswer == true else { observationConsent = consent.reduced[proposal.key] ?? "cancelled"; return false }
+        return true
+    }
     func observed(_ snapshot: WindowSnapshot, generation: Int) throws {
         try state.requireGeneration(generation)
         try display.requireAdmitted(snapshot)
@@ -284,6 +296,12 @@ final class AgentDesktopController {
         actionGeneration = state.generation
     }
     func endInput() { actionGeneration = nil }
+    func showActivity(_ action: DesktopAction, at point: CGPoint?) {
+        guard state.ready, inputPause == nil, !Task.isCancelled,
+              actionGeneration == state.generation, let frame = display.frame else { return }
+        window.activity.show(action, point: point, display: frame)
+    }
+    func clearActivity() { window.activity.clear() }
     /// Per-key pauses keep stop/lock/generation checks, not window enumeration/AX.
     func requireContinuation() throws {
         if desktopLocked() { throw OpenCUError("SCREEN_LOCKED", "macOS is locked. Read fresh state after unlocking.") }

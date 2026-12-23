@@ -58,10 +58,20 @@ def main() -> int:
         ], cwd=root, check=True)
         subprocess.run([str(capture)], cwd=root, check=True, timeout=30)
 
+        feedback = Path(directory) / "desktop-feedback-tests"
+        subprocess.run([
+            "xcrun", "swiftc", "-parse-as-library",
+            str(sources / "WindowMovePreference.swift"),
+            str(sources / "AgentDesktopFeedback.swift"),
+            str(root / "tests/desktop-feedback.swift"), "-o", str(feedback),
+        ], cwd=root, check=True)
+        subprocess.run([str(feedback)], cwd=root, check=True, timeout=30)
+
         localization = Path(directory) / "presence-localization-tests"
         subprocess.run([
             "xcrun", "swiftc", "-parse-as-library",
             str(sources / "PresenceStrings.swift"),
+            str(sources / "AgentDesktopFeedback.swift"),
             str(root / "tests/presence-localization.swift"), "-o", str(localization),
         ], cwd=root, check=True)
         subprocess.run([str(localization), str(root / "native/Resources")], cwd=root, check=True, timeout=30)
@@ -111,6 +121,7 @@ def main() -> int:
             str(sources / "Keyboard.swift"),
             str(sources / "BackgroundFocus.swift"),
             str(sources / "OpaqueFocusStealLatch.swift"),
+            str(sources / "AgentDesktopFeedback.swift"),
             str(sources / "InputController.swift"),
             str(sources / "AgentDisplayLogic.swift"),
             str(sources / "AgentDesktopLogic.swift"),

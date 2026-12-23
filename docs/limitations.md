@@ -55,7 +55,11 @@ the evidence files linked below.
   and unsupported Windows editions remain unmeasured. This is UI
   isolation, not a security sandbox.
 - **macOS agent desktop.** A watch-only virtual monitor in the same macOS session,
-  not a Windows-style separate session. Each window move needs local consent.
+  not a Windows-style separate session. OpenCU asks for each move by default. The person can
+  opt into future moves of ordinary background windows across agents, apps and
+  sessions in the preview or `opencu setup`. Foreground windows, dialogs and
+  ambiguous cases retain their checks. Turning it off applies to the next move,
+  including in running desktops. Separate macOS permission prompts still apply.
   Background-capable windows work as usual; custom-drawn (opaque) windows admitted
   into `agent_desktop` gain guarded background input with `BackgroundFocus`,
   key-window priming and the `OPAQUE_FOCUS_STOLE` circuit breaker (see below), while
@@ -153,7 +157,7 @@ the evidence files linked below.
 
 - There is no per-app allowlist or task approval system. The calling agent is
   responsible for its requests. macOS agent desktop adds local consent before
-  moving each window, and before using an already-present window of another
+  moving each window by default, and before using an already-present window of another
   process. That card is a person-facing check, not a barrier against other local
   automation running as the same user (including Accessibility automation).
 - OpenCU's signature identifies it to macOS; it does not restrict callers. Any
@@ -166,7 +170,9 @@ the evidence files linked below.
 - Decorative macOS presence overlays (agent cursor, swarm animations and the
   title-bar text badge) were removed to cut overhead and avoid echoing typed or
   pasted text in screen recordings; the menu-bar **Stop** button and
-  `STOPPED_BY_PERSON` latch remain intact.
+  `STOPPED_BY_PERSON` latch remain intact. Only the local virtual-display preview
+  marks delivered actions. Its pointer interpolates between known locations, with
+  no target or input text. A posted event does not prove the app acted on it.
 - While connected, OpenCU turns on `AXEnhancedUserInterface` in Chrome-family
   browsers so their pages are readable. This slows window moves by window
   managers; OpenCU turns it off again on disconnect.

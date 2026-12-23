@@ -36,7 +36,7 @@ struct PresenceStrings {
 enum AgentDesktopStatusText: String, CaseIterable {
     case starting = "Starting…"
     case waiting = "Waiting for the agent"
-    case watchOnly = "Watch only · Waiting for an app"
+    case watchOnly = "Watch only"
     case locked = "Paused while this Mac is locked"
     case confirmation = "Input paused for a macOS confirmation"
 }

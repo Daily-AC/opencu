@@ -59,18 +59,23 @@ final class PresenceController: NSObject, NSMenuDelegate, NSApplicationDelegate 
         scheduleIdleDismiss()
     }
 
-    static func statusGlyph(size: NSSize) -> NSImage {
+    nonisolated static func mark(origin: CGPoint, side: CGFloat) -> NSBezierPath {
         let vertices = [CGPoint(x: 0, y: 0), CGPoint(x: 1, y: 0.357), CGPoint(x: 0.411, y: 0.411), CGPoint(x: 0.357, y: 1)]
+        let path = NSBezierPath()
+        for (index, vertex) in vertices.enumerated() {
+            let point = CGPoint(x: origin.x + vertex.x * side, y: origin.y + vertex.y * side)
+            if index == 0 { path.move(to: point) } else { path.line(to: point) }
+        }
+        path.close()
+        path.lineJoinStyle = .round
+        return path
+    }
+
+    static func statusGlyph(size: NSSize) -> NSImage {
         let image = NSImage(size: size, flipped: true) { rect in
             let side = min(rect.width, rect.height) * 0.74
             let origin = CGPoint(x: rect.midX - side * 0.46, y: rect.midY - side * 0.46)
-            let path = NSBezierPath()
-            for (index, vertex) in vertices.enumerated() {
-                let point = CGPoint(x: origin.x + vertex.x * side, y: origin.y + vertex.y * side)
-                if index == 0 { path.move(to: point) } else { path.line(to: point) }
-            }
-            path.close()
-            path.lineJoinStyle = .round
+            let path = mark(origin: origin, side: side)
             path.lineWidth = 1
             NSColor.black.setFill()
             NSColor.black.setStroke()

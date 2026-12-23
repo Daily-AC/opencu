@@ -38,8 +38,13 @@ the original before the first write. Denial/expiry remains reduced for that
 lifetime; input returns AGENT_DESKTOP_CONSENT_REQUIRED. Lock and cancellation are not declines. Nonmovable windows return reduced text
 with a reason. New windows already on the monitor inherit admission only from an
 admitted window of the same process; other processes require an Allow this window
-card. Neither case writes geometry or creates a restoration record. No re-offer row, blanket
-consent, MCP consent parameter or prompts from waits/internal/final reads.
+card. Neither case writes geometry or creates a restoration record. No re-offer row, MCP consent parameter or prompts from waits/internal/final reads.
+
+Update (2026-12-23): the person can opt into future moves of ordinary background
+windows across callers and sessions from the preview or setup. Read the local
+boolean on each eligible move, defaulting to a card. Preserve per-window refusals,
+exact validation, restoration and the separate Allow once path. Only the preview
+draws action feedback. Capture and input delivery remain independent.
 
 Move once includes return of that exact window on stop/close/EOF. A multi-window
 ledger preserves distinct originals. Any departure from the agent display revokes admission and

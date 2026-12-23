@@ -210,7 +210,7 @@ function index(reply, match) {
 }
 
 try {
-  await ask('This live run creates a virtual display and disposable fixture windows. Enable Stage Manager and ensure OpenCU permissions are already granted. Keep personal apps untouched.');
+  await ask('This live run creates a virtual display and disposable fixture windows. Enable Stage Manager and ensure OpenCU permissions are already granted. This per-window test expects “Always allow moves to the agent display” (始终允许将窗口移入虚拟屏) to be off in opencu setup. Keep personal apps untouched.');
   assert.equal(await command('/usr/bin/defaults', ['read', 'com.apple.WindowManager', 'GloballyEnabled']), '1', 'Owner must enable Stage Manager');
   const binary = path.join(temporary, 'fixture-binary'), monitor = path.join(temporary, 'pointer-monitor');
   await command('/usr/bin/xcrun', ['swiftc', path.join(root, 'tests/fixtures/OpenCUFixture.swift'), '-framework', 'AppKit', '-o', binary]);

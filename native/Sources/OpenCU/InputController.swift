@@ -5,6 +5,7 @@ import Darwin
 @MainActor
 final class InputController {
     var hub: AgentHub?
+    var onActivity: ((DesktopAction, CGPoint?) -> Void)?
     var requirePointerAllowed: ((CGRect) throws -> Void)?
     var requireInputAllowed: (() throws -> Void)?
     var onOpaqueFocusStolen: (() -> Void)?
@@ -91,6 +92,7 @@ final class InputController {
                 try await self.prepareFocus(snapshot)
                 try await self.send(chord, duration: holdDuration, snapshot: snapshot)
             }
+            onActivity?(.key, nil)
         case "type_text":
             try requireTextWindow(snapshot)
             try validateKeyboardDelivery(snapshot)
@@ -99,6 +101,7 @@ final class InputController {
                 try await self.prepareFocus(snapshot)
                 try await self.typeText(text, snapshot)
             }
+            onActivity?(.type, nil)
         case "paste":
             try requireTextWindow(snapshot)
             try validateKeyboardDelivery(snapshot)
@@ -106,12 +109,15 @@ final class InputController {
                 try await self.prepareFocus(snapshot)
                 try await self.paste(args, snapshot)
             }
+            onActivity?(.paste, nil)
         case "scroll": try await scroll(args, snapshot)
         case "set_value":
             try setValue(args, snapshot)
+            onActivity?(.set, nil)
             lastActionWasSynchronous = true
         case "select_text":
             try selectText(args, snapshot)
+            onActivity?(.select, nil)
             lastActionWasSynchronous = true
         case "perform_secondary_action":
             let element = try indexedElement(args, snapshot)
@@ -121,6 +127,7 @@ final class InputController {
             }
             if inFilePanel(element, snapshot) { releaseFocus() }
             let effect = try await perform(action, on: element)
+            if !effect.requiresObservation { onActivity?(.secondary, nil) }
             lastActionWasSynchronous = !effect.requiresObservation
             return effect
         default: throw OpenCUError("UNKNOWN_METHOD", "Unknown input method: \(method)")
@@ -466,6 +473,7 @@ final class InputController {
             try await prepareAXFocus(snapshot, element: element)
             _ = try indexedElement(args, snapshot)
             let effect = try await perform(kAXPressAction, on: element)
+            if !effect.requiresObservation { onActivity?(.click, nil) }
             lastActionWasSynchronous = !effect.requiresObservation
             return effect
         }
@@ -483,6 +491,7 @@ final class InputController {
                     // Remote panel text controls accept AX focus. Never send a
                     // pointer event to the host window at a remote control's point.
                     lastActionWasSynchronous = true
+                    onActivity?(.click, nil)
                     return .none
                 }
             }
@@ -523,6 +532,7 @@ final class InputController {
                 if number < Int(count) { try await self.pause(0.05) }
             }
         }
+        onActivity?(.click, location)
         return .none
     }
 
@@ -605,6 +615,7 @@ final class InputController {
             var up = try self.mouseEvent(.leftMouseUp, at: start, button: .left, source: source, window: window)
             try Task.checkCancellation()
             down.postToPid(snapshot.app.pid)
+            self.onActivity?(.drag, start)
             defer {
                 up.timestamp = DispatchTime.now().uptimeNanoseconds
                 up.postToPid(snapshot.app.pid)
@@ -626,6 +637,7 @@ final class InputController {
                     let move = try self.mouseEvent(.leftMouseDragged, at: location, button: .left, source: source, window: window)
                     up = try self.mouseEvent(.leftMouseUp, at: location, button: .left, source: source, window: window)
                     move.postToPid(snapshot.app.pid)
+                    self.onActivity?(.drag, location)
                     if step < steps {
                         let deadline = began + totalSeconds * rawFraction
                         let remaining = deadline - ProcessInfo.processInfo.systemUptime
@@ -649,6 +661,7 @@ final class InputController {
                 let move = try self.mouseEvent(.leftMouseDragged, at: location, button: .left, source: source, window: window)
                 up = try self.mouseEvent(.leftMouseUp, at: location, button: .left, source: source, window: window)
                 move.postToPid(snapshot.app.pid)
+                self.onActivity?(.drag, location)
                 try await self.pause(0.015)
             }
         }
@@ -701,6 +714,7 @@ final class InputController {
             hover.postToPid(snapshot.app.pid)
             event.postToPid(snapshot.app.pid)
         }
+        onActivity?(.scroll, location)
     }
 
     private func setValue(_ args: Arguments, _ snapshot: WindowSnapshot) throws {

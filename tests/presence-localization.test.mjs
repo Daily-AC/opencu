@@ -14,7 +14,7 @@ test('all literal presence and desktop UI keys exist in both bundle tables', asy
     return new Map(entries);
   }));
   assert.deepEqual([...tables[0].keys()].sort(), [...tables[1].keys()].sort());
-  for (const name of ['AgentDesktopWindow', 'PresenceController', 'PermissionSetup', 'AgentDisplaySPI']) {
+  for (const name of ['AgentDesktopWindow', 'WindowMoveControl', 'PresenceController', 'PermissionSetup', 'AgentDisplaySPI']) {
     const source = await read(`native/Sources/OpenCU/${name}.swift`);
     for (const match of source.matchAll(new RegExp(`\\.(?:text|format)\\((${quoted})`, 'g'))) {
       const key = JSON.parse(match[1]);

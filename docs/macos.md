@@ -178,13 +178,31 @@ and Stop controls follow the first preferred system language:
 Simplified Chinese for zh-Hans/zh-CN/zh-SG, English otherwise. MCP text and error
 codes stay English; Windows host text stays English in this release.
 Start moves no app window.
-An explicit `get_app_state` on a window outside the monitor presents **Move once**
+By default, an explicit `get_app_state` on a window outside the monitor presents **Move once**
 and **Keep here** in the preview, bringing it back from the Dock if needed. The card expires after 60 seconds.
 Declined or expired windows stay text-only/read-only for that desktop's lifetime.
 Lock or request cancellation is not a decline; a later explicit read may ask again.
 Full-screen, minimized and other nonmovable windows remain readable as reduced
 text-only state, with the refusal reason in `opencu/agentDesktop` metadata. Internal
 reads, waits and final action reads never ask or move a new window.
+
+**Always allow moves to the agent display** is off by default. Change it in the
+preview or in **Permissions…** (also available through `opencu setup` without
+starting a desktop). The setting applies to all callers and apps for this Mac
+user across connections and restarts. Only future explicit requests to move
+ordinary background windows skip the card. A pending card still needs your
+decision. The frontmost app, dialogs, file panels and uncertain window identities
+keep their checks. Turning it off restores prompts on the next move, even for
+running workers. It leaves already admitted windows in place. Both modes return
+eligible moved windows on stop. Neither changes system permissions, background
+input eligibility, host approvals or a previous refusal.
+
+The preview briefly marks input sent by OpenCU. Its pointer travels between known
+positions and follows actual drag events. A ring marks the click location. AX
+actions without a pointer and keyboard actions show only a category, never a
+text value, key name or clipboard content. These marks stay in the preview, even
+in clean view. They do not move your cursor or appear in agent screenshots. Check
+the app's state to verify the result of an action.
 
 A new window already on the agent display can inherit admission from an admitted
 window of the same process; OpenCU does not move it and records no return frame.

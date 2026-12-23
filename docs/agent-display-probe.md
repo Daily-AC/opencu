@@ -2,7 +2,7 @@
 
 > Historical feasibility evidence. **The experimental engine methods and
 > `scripts/probe-agent-display.mjs` have been removed.** The product path now uses `agent_desktop` with
-> a native preview, local per-window consent, multiple restoration records and a
+> a native preview, local per-window consent by default, multiple restoration records and a
 > connection-wide stop latch. Run `scripts/verify-agent-desktop-mac.mjs --owner-present`
 > for product acceptance; do not treat the old two-connection probe as product
 > consent or lifecycle verification. This history and its measured limitations

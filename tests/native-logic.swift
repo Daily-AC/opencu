@@ -572,6 +572,19 @@ struct OpenCUInputLogicChecks {
         consent.returned("window4")
         let returnedAgain = try consent.begin(window: "window4", now: 410)
         expect(returnedAgain == nil, "Manual return cannot be automatically undone")
+        for enabled in [false, true] {
+            for ordinary in [false, true] {
+                let needsCard = AgentDesktopAdmissionPolicy.needsCard(.askMove, allowMoves: enabled, ordinaryWindow: ordinary)
+                expect(needsCard == !(enabled && ordinary), "Only an opt-in for an ordinary move can skip the card")
+                expect(AgentDesktopAdmissionPolicy.needsCard(.askUse, allowMoves: enabled, ordinaryWindow: ordinary),
+                       "Existing-display use by another process still needs approval")
+            }
+        }
+        for window in ["pid:birth:window1", "window2", "window4"] {
+            let choice = AgentDesktopAdmissionPolicy.choice(admitted: false, onDisplay: false, sameProcess: true,
+                sticky: consent.reduced[window] != nil, explicit: true)
+            expect(choice == .reduced, "Declined, expired and returned windows stay reduced before consulting preferences")
+        }
         var multi = AgentDisplayLedger()
         try multi.created(44)
         try multi.remember(savedFrame)

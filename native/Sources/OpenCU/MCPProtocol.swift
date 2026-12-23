@@ -33,7 +33,7 @@ enum MCPProtocol {
         "Actions return updated state; run_actions runs up to 16 steps in-process with semantic target {role,title,identifier} (MACRO_DRIFT on mismatch) and inline until waits; use wait_for_change for bounded event waits. Unconfirmed AX actions stop batches without replay; read get_app_state before continuing.",
         "Use paste for Unicode/multiline text. Verify results before reporting success. Input runs in background; call activate_app only when foreground is needed. Do not operate one app concurrently across sessions.",
         "STOPPED_BY_PERSON stops this connection permanently: never reconnect or retry without explicit permission (text-only reads stay allowed outside agent_desktop).",
-        "agent_desktop opens a virtual display with a watch-only preview. Explicit get_app_state asks per-window consent; admitted custom-drawn windows allow guarded opaque background input (OPAQUE_FOCUS_STOLE latches if focus is stolen); denied/expired windows stay read-only. No activate_app in desktop mode; stop when done (5m idle -> AGENT_DESKTOP_IDLE_STOPPED); pauses while locked.",
+        "agent_desktop opens a virtual display with a watch-only preview. Explicit get_app_state asks per-window consent by default; admitted custom-drawn windows allow guarded opaque background input (OPAQUE_FOCUS_STOLE latches if focus is stolen); denied/expired windows stay read-only. No activate_app in desktop mode; stop when done (5m idle -> AGENT_DESKTOP_IDLE_STOPPED); pauses while locked.",
     ].joined(separator: " ")
 
     // MARK: - JSON Type Helpers (distinguishing CFBoolean from NSNumber)

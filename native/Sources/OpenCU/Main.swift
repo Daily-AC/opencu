@@ -66,6 +66,9 @@ final class Engine {
     private func initializeDesktop() {
         guard desktopOwner == nil else { return }
         desktopOwner = AgentDesktopController(display: agentDisplay)
+        input.onActivity = { [weak self] action, point in
+            self?.desktopOwner?.showActivity(action, at: point)
+        }
         desktop.onInvalidate = { [weak self] in
             self?.snapshot = nil
             self?.input.releaseFocus()
@@ -129,6 +132,7 @@ final class Engine {
         presence.disconnect()
         if activeSensitive || ownsDesktop { activeTask?.cancel() }
         desktopOwner?.cancelConsent()
+        desktopOwner?.clearActivity()
         focusGuard.cancel()
         input.cancelOpaqueFocusWatch()
     }
@@ -352,9 +356,15 @@ final class Engine {
         } else {
             focusGuard.protect(target: app.pid)
         }
-        let effect = try await input.perform(method: method, args: args, snapshot: current)
-        observer.record(effect, pid: app.pid)
-        return effect
+        do {
+            let effect = try await input.perform(method: method, args: args, snapshot: current)
+            if effect.requiresObservation { desktopOwner?.clearActivity() }
+            observer.record(effect, pid: app.pid)
+            return effect
+        } catch {
+            desktopOwner?.clearActivity()
+            throw error
+        }
     }
 
     @MainActor

@@ -39,8 +39,10 @@ private-window-picker reminder even with a grant; capture is not refused for tha
 
 The former `experimental_agent_display_*` methods and `scripts/probe-agent-display.mjs`
 were removed. The only display lifecycle exposed by the native engine is the
-product `agent_desktop_start/stop/status` path used by MCP, with native per-window
-consent/admission and a connection stop latch. Retired methods return
+product `agent_desktop_start/stop/status` path used by MCP, with native admission
+for each window and a connection stop latch. The local move preference applies
+only to an explicit observation of an eligible background window. It has no
+engine parameter. The preview draws actions independently of window screenshots. Retired methods return
 `METHOD_NOT_FOUND`; there is no consent-free relocation command. The
 [probe record](agent-display-probe.md) remains historical evidence.
 

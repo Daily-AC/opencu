@@ -89,6 +89,12 @@ enum AgentDesktopAdmissionPolicy {
         guard explicit else { return .reduced }
         return onDisplay ? .askUse : .askMove
     }
+    /// Applied only after the normal admission decision (including explicit reads,
+    /// prior refusals and external returns). Never turns an Allow once into a move.
+    static func needsCard(_ choice: Choice, allowMoves: @autoclosure () -> Bool,
+                          ordinaryWindow: @autoclosure () -> Bool) -> Bool {
+        choice != .askMove || !allowMoves() || !ordinaryWindow()
+    }
     static func reducedReason(_ error: OpenCUError) -> String? {
         let codes: Set<String> = ["AGENT_DISPLAY_UNSUPPORTED_WINDOW", "AGENT_DISPLAY_AX_BOUNDS_UNAVAILABLE",
             "AGENT_DISPLAY_WINDOW_ID_UNAVAILABLE", "AGENT_DISPLAY_AMBIGUOUS_WINDOW", "AGENT_DISPLAY_ORIGINAL_DISPLAY_MISSING"]

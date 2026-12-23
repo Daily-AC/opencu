@@ -73,7 +73,16 @@ final class AgentDisplay {
             throw OpenCUError("AGENT_DISPLAY_BUSY", "Restore and destroy the previous display first.")
         }
         try reconfiguration.start()
-        baseline = try displays()
+        if requiresFreshDisplayList {
+            // A raw engine connection can create a second desktop after confirmed
+            // cleanup. The removal snapshot cannot contain its new display.
+            baseline = try await Task.detached { try FreshOnlineDisplays.list() }.value
+            try checkDesktop()
+            requiresFreshDisplayList = false
+            lastFreshDisplays = nil
+        } else {
+            baseline = try displays()
+        }
         guard let main = baseline.first(where: \.main), !baseline.contains(where: \.mirrored),
               let screen = NSScreen.screens.first(where: { ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? UInt32) == main.id }),
               [CGFloat(1), CGFloat(2)].contains(screen.backingScaleFactor) else {
@@ -317,6 +326,25 @@ final class AgentDisplay {
         return Proposal(app: app, window: window, windowID: id, frame: frame, displayID: onDisplay ? agentID : source!.id,
             destination: onDisplay ? frame : try AgentDisplayGeometry.destination(original: frame, display: agent),
             title: axString(window, kAXTitleAttribute) ?? "Untitled window", requiresMove: !onDisplay)
+    }
+
+    /// Unattended relocation is narrower than a one-off decision by the person.
+    /// Unknown AX roles, sheets, panels and the app in use still need a card.
+    func ordinaryBackgroundWindow(_ proposal: Proposal) -> Bool {
+        let window = proposal.window
+        guard proposal.requiresMove, let front = NSWorkspace.shared.frontmostApplication,
+              front.processIdentifier != proposal.app.pid,
+              !proposal.app.application.isTerminated, proposal.app.application.launchDate != nil,
+              exactWindowID(window, pid: proposal.app.pid) == proposal.windowID,
+              axString(window, kAXSubroleAttribute) == kAXStandardWindowSubrole,
+              axValue(window, kAXModalAttribute) as? Bool == false,
+              !InputController.isFilePanel(role: kAXWindowRole, identifier: axString(window, kAXIdentifierAttribute)),
+              let children = axValue(window, kAXChildrenAttribute) as? [AXUIElement] else { return false }
+        if let focused = axElement(AXUIElementCreateApplication(proposal.app.pid), kAXFocusedUIElementAttribute),
+           axString(focused, kAXSubroleAttribute) == kAXSecureTextFieldSubrole { return false }
+        return !children.contains {
+            ChangeWatcherPolicy.isDialog(role: axString($0, kAXRoleAttribute), subrole: axString($0, kAXSubroleAttribute))
+        }
     }
 
     func hasAdmittedProcess(_ app: TargetApp) -> Bool {
