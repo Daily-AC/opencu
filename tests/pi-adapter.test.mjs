@@ -23,17 +23,17 @@ function harness(t) {
     registerTool: tool => registered.set(tool.name, tool),
     on: (name, handler) => handlers.set(name, handler),
   });
-  const emit = (name, event = {}) => handlers.get(name)(event);
+  const emit = (name, event = {}, ctx = {}) => handlers.get(name)(event, ctx);
   t.after(() => emit('session_shutdown'));
   return { registered, emit, call: (name, params = {}, id = 'fixture-call', signal) => registered.get(name).execute(id, params, signal) };
 }
 
-async function fixture(t, results = []) {
+async function fixture(t, results = [], catalog = tools) {
   await mkdir(path.join(root, '.cache'), { recursive: true });
   const dir = await mkdtemp(path.join(root, '.cache/pi-adapter-'));
   const logFile = path.join(dir, 'events.jsonl');
   const config = path.join(dir, 'config.json');
-  await writeFile(config, JSON.stringify({ log: logFile, instructions: 'Fixture OpenCU instructions.', tools, results }));
+  await writeFile(config, JSON.stringify({ log: logFile, instructions: 'Fixture OpenCU instructions.', tools: catalog, results }));
   const previous = { OPENCU_COMMAND: process.env.OPENCU_COMMAND, OPENCU_ARGS: process.env.OPENCU_ARGS };
   process.env.OPENCU_COMMAND = process.execPath;
   process.env.OPENCU_ARGS = JSON.stringify([path.join(root, 'tests/fixtures/pi-mcp-server.mjs'), config, 'argument with spaces', '中文']);
@@ -172,4 +172,54 @@ test('real OpenCU descriptors register unchanged without starting the native eng
   assert.deepEqual(await f.emit('before_agent_start', { systemPrompt: 'Caller prompt' }), {
     systemPrompt: 'Caller prompt\n\n' + client.getInstructions(),
   });
+});
+
+test('Pi forwards only block boundaries to its current desktop, including abort and cleanup', async t => {
+  const preview = '00000000-0000-4000-8000-000000000001';
+  const next = '00000000-0000-4000-8000-000000000002';
+  const reply = id => ({ content: [], _meta: { 'opencu/preview': id } });
+  const f = await fixture(t, [reply(preview), { content: [] }, reply(next)], [
+    { name: 'agent_desktop', inputSchema: { type: 'object' } },
+  ]);
+  const send = (type, contentIndex = 0) => f.emit('message_update', { assistantMessageEvent: {
+    type, contentIndex,
+    get content() { throw Error('block text read'); },
+    get partial() { throw Error('message read'); },
+    get delta() { throw Error('delta read'); },
+  } });
+  await f.emit('session_start');
+  f.emit('message_start');
+  send('thinking_start');
+  const result = await f.call('agent_desktop', { action: 'start' });
+  assert.deepEqual(result.details._meta, {});
+  f.emit('message_start');
+  send('text_start');
+  send('thinking_delta');
+  send('thinking_start');
+  send('thinking_start');
+  send('thinking_start', 1);
+  send('thinking_end');
+  send('thinking_end', 2);
+  send('thinking_end', 1);
+  f.emit('message_end');
+  send('thinking_start'); // stale
+  const abort = new AbortController();
+  f.emit('message_start', {}, { signal: abort.signal });
+  send('thinking_start');
+  abort.abort();
+  send('thinking_start');
+  await f.call('agent_desktop', { action: 'stop' });
+  f.emit('message_start');
+  send('thinking_start');
+  await f.call('agent_desktop', { action: 'start' });
+  f.emit('message_start');
+  send('thinking_start');
+  f.emit('message_end');
+  f.emit('message_start');
+  send('thinking_start');
+  await f.emit('session_shutdown');
+  const hints = (await f.events()).filter(e => e.event === 'preview').map(e => e.params);
+  assert.deepEqual(hints, Array.from({ length: 8 }, (_, i) => ({
+    preview: i < 4 ? preview : next, sequence: i + 1, active: i % 2 === 0,
+  })));
 });

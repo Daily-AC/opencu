@@ -29,6 +29,12 @@ const server = new McpServer(
 );
 const runtime = new AgentDesktopRuntime({ root });
 
+// Only a host notification, never a tool. Do not count display hints as use.
+if (isDarwin) server.server.setNotificationHandler(z.object({
+  method: z.literal('notifications/opencu/preview'),
+  params: z.strictObject({ preview: z.uuid(), sequence: z.int().positive(), active: z.boolean() }),
+}), ({ params }) => runtime.preview(params));
+
 // Raw base schemas for deduplicated secondary tools and run_actions union branches.
 const rawApp = z.string().min(1);
 const rawElementIndex = z.number().int();

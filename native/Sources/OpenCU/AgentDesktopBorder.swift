@@ -1,5 +1,29 @@
 import AppKit
 
+/// Draw the existing localized label once. Source-atop limits the moving
+/// highlight to its glyphs, preserving layout, accessibility and contrast.
+@MainActor
+final class DesktopCaption: NSTextField {
+    var sweep: CGFloat? { didSet { if oldValue != sweep { needsDisplay = true } } }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let sweep, let ctx = NSGraphicsContext.current?.cgContext else {
+            super.draw(dirtyRect)
+            return
+        }
+        ctx.beginTransparencyLayer(auxiliaryInfo: nil)
+        super.draw(dirtyRect)
+        ctx.setBlendMode(.sourceAtop)
+        let blue = NSColor.systemBlue
+        let clear = blue.withAlphaComponent(0)
+        let x = bounds.width * (1.8 * sweep - 0.4)
+        let width = bounds.width * 0.4
+        NSGradient(colors: [clear, blue.withAlphaComponent(0.9), clear])?.draw(
+            from: CGPoint(x: x - width, y: 0), to: CGPoint(x: x + width, y: 0), options: [])
+        ctx.endTransparencyLayer()
+    }
+}
+
 /// Local-only feedback for an in-flight desktop operation. The transparent
 /// center and the pointer's separate view keep the target and its label legible.
 @MainActor
@@ -11,28 +35,52 @@ final class AgentDesktopBorder: NSView {
     override var isFlipped: Bool { true }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
-    func pause() {
-        timer?.invalidate()
-        timer = nil
+    weak var caption: DesktopCaption?
+    private var fadeBegan: TimeInterval?
+    private var riseBegan: TimeInterval = 0
+    private var initialStrength: CGFloat = 0
+    private static let cycle: TimeInterval = 1.8
+
+    private func strength(at time: TimeInterval) -> CGFloat {
+        if let fadeBegan {
+            let remaining = max(0, 1 - (time - fadeBegan) / Self.cycle)
+            return initialStrength * remaining * remaining
+        }
+        return initialStrength + (1 - initialStrength) * min(1, (time - riseBegan) / 0.14)
     }
 
-    func show(_ active: Bool) {
-        guard active, window?.isMiniaturized == false else {
-            pause()
+    func show(_ active: Bool, fading: Bool = false) {
+        let still = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        guard window?.isMiniaturized == false, active || (fading && !still && !isHidden) else {
+            timer?.invalidate(); timer = nil
+            caption?.sweep = nil
+            fadeBegan = nil
             if !isHidden { isHidden = true }
             return
         }
-        let still = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        if !isHidden && reduced == still && (still || timer != nil) { return }
-        pause()
+        if !isHidden && reduced == still && active == (fadeBegan == nil) { return }
+        let time = now
+        initialStrength = isHidden ? 0 : strength(at: time)
+        if isHidden { began = time }
+        riseBegan = time
+        fadeBegan = active ? nil : time
         reduced = still
-        if isHidden { began = now }
         isHidden = false
         needsDisplay = true
-        guard !still else { return }
+        if !active || still { caption?.sweep = nil }
+        if still { timer?.invalidate(); timer = nil; return }
+        guard timer == nil else { return }
         let timer = Timer(timeInterval: 1 / 24.0, repeats: true) { [weak self] timer in
             MainActor.assumeIsolated {
-                guard let self, self.window != nil else { timer.invalidate(); return }
+                guard let self else { timer.invalidate(); return }
+                let time = self.now
+                if self.window == nil || self.fadeBegan.map({ time - $0 >= Self.cycle }) == true {
+                    self.show(false)
+                    return
+                }
+                if self.fadeBegan == nil {
+                    self.caption?.sweep = ((time - self.began) / Self.cycle).truncatingRemainder(dividingBy: 1)
+                }
                 self.needsDisplay = true
             }
         }
@@ -53,7 +101,7 @@ final class AgentDesktopBorder: NSView {
         let elapsed = now - began
         let phase = reduced ? 0 : elapsed * (2 * Double.pi / 4.8)
         // A short read should not flash a full-strength border.
-        let strength = reduced ? 1 : min(1, elapsed / 0.14)
+        let strength = reduced ? 1 : strength(at: now) * (0.90 + 0.10 * cos(phase * 2))
         ctx.saveGState()
         defer { ctx.restoreGState() }
         ctx.clip(to: picture)

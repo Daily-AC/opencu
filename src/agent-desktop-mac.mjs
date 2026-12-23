@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { OpenCURuntime } from './opencu-runtime.mjs';
 
 const failure = (code, message, details) => Object.assign(new Error(message), { code, details });
@@ -12,6 +13,7 @@ export class MacAgentDesktopRuntime {
   #factory;
   #normal;
   #desktop;
+  #preview;
   #tail = Promise.resolve();
   #state = 'inactive';
   #personStop;
@@ -48,6 +50,12 @@ export class MacAgentDesktopRuntime {
       agentDesktop: desktop, onPersonStop: this.#latch,
       ...(desktop ? { onDesktopEvent: this.#event } : {}) });
   }
+  preview({ preview, sequence, active }) {
+    if (!this.#closing && !this.#stopping && !this.#failure && !this.#personStop
+        && this.#state === 'running' && preview && preview === this.#preview) {
+      this.#desktop?.preview(sequence, active);
+    }
+  }
   async call(method, args = {}, signal) {
     this.#inFlight++;
     try { return await this.#call(method, args, signal); }
@@ -74,7 +82,11 @@ export class MacAgentDesktopRuntime {
       if (this.#stopping) throw failure('AGENT_DESKTOP_UNAVAILABLE', 'Agent desktop cleanup is in progress. No app operation was sent.');
       if (this.#failure) throw this.#failure;
       if (this.#fresh && !['list_apps', 'get_app_state', 'agent_desktop'].includes(method)) throw failure('OBSERVATION_REQUIRED', 'The desktop changed. Read fresh app state before input.');
-      if (method === 'agent_desktop') return await this.#start(signal);
+      if (method === 'agent_desktop') {
+        const result = await this.#start(signal);
+        if (this.#state === 'running' && this.#preview) result._meta = { 'opencu/preview': this.#preview };
+        return result;
+      }
       try {
         const result = await (this.#desktop ?? this.#normal).call(method, args, signal);
         if (this.#personStop && this.#state !== 'inactive') throw this.#personStop;
@@ -97,6 +109,7 @@ export class MacAgentDesktopRuntime {
     if (this.#closing) throw failure('ENGINE_DISCONNECTED', 'OpenCU is closing.');
     if (this.#personStop) throw this.#personStop;
     this.#desktop = this.#runtime(true);
+    this.#preview = randomUUID();
     try {
       const status = await this.#desktop.desktopControl('start', {}, signal);
       this.#lastStatus = status;

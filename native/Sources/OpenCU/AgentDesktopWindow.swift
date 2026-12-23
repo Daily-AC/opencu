@@ -38,7 +38,8 @@ final class AgentDesktopWindow: NSObject, NSWindowDelegate {
     private var displayed: AgentDesktopStatusText?
     private var settle: Timer?
     private let indicator = NSImageView()
-    private lazy var caption = NSTextField(labelWithString: strings.text(AgentDesktopStatusText.starting.rawValue))
+    private var expiry: Timer?
+    private lazy var caption = DesktopCaption(labelWithString: strings.text(AgentDesktopStatusText.starting.rawValue))
     private lazy var message = NSTextField(wrappingLabelWithString: strings.text(AgentDesktopStatusText.starting.rawValue))
     private lazy var moves = WindowMoveControl(strings: strings)
     private lazy var allow = FirstMouseButton(title: strings.text("Move once"), target: nil, action: nil)
@@ -113,6 +114,7 @@ final class AgentDesktopWindow: NSObject, NSWindowDelegate {
         spacer.setContentHuggingPriority(.init(1), for: .horizontal)
         controls.setViews([moves, spacer, buttons], in: .leading)
         controls.spacing = 8
+        border.caption = caption
         caption.font = .systemFont(ofSize: 13, weight: .medium)
         indicator.image = NSImage(systemSymbolName: "circle.fill", accessibilityDescription: nil)?
             .withSymbolConfiguration(.init(pointSize: 8, weight: .regular))
@@ -178,36 +180,66 @@ final class AgentDesktopWindow: NSObject, NSWindowDelegate {
     func status(_ status: AgentDesktopStatusText) {
         moves.refresh()
         let wasClean = cleanActive
+        if status != .watchOnly { expiry?.invalidate(); expiry = nil }
         progress.update(status)
         renderStatus()
         if wasClean != cleanActive { applyClean() }
     }
     func work(_ work: AgentDesktopStatusText?) {
+        expiry?.invalidate(); expiry = nil
         settle?.invalidate(); settle = nil
         progress.work(work)
         renderStatus()
     }
-    /// An input and the automatic reread are separate native calls. Stop the
-    /// animation immediately, but avoid a one-frame idle flash between them.
-    func settleWork() {
-        guard displayed == .operating || displayed == .reading else { work(nil); return }
-        progress.work(nil)
-        border.pause()
-        settle?.invalidate()
-        let timer = Timer(timeInterval: 0.10, repeats: false) { [weak self] _ in
+
+    private func clearAfter(_ interval: TimeInterval) {
+        expiry?.invalidate()
+        let timer = Timer(timeInterval: interval, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated { self?.work(nil) }
         }
-        settle = timer
+        expiry = timer
         RunLoop.main.add(timer, forMode: .common)
     }
-    private func renderStatus() {
+
+    func thinking(_ active: Bool) {
+        guard decision == nil, progress.thinking(active) else { return }
+        expiry?.invalidate(); expiry = nil
+        renderStatus()
+        if active { clearAfter(90) } // Bound a lost end even if the host stays connected.
+    }
+
+    func finishWork(completed: Bool, timedOut: Bool) {
+        guard let displayed, displayed.active, displayed != .thinking else { return }
+        if timedOut {
+            work(.timedOut)
+            clearAfter(1.2)
+        } else if !completed {
+            work(nil)
+        } else {
+            progress.work(nil)
+            // An input and its automatic reread are separate native calls.
+            guard displayed == .operating || displayed == .reading else { renderStatus(fading: true); return }
+            settle?.invalidate()
+            let timer = Timer(timeInterval: 0.10, repeats: false) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.settle = nil
+                    self?.renderStatus(fading: true)
+                }
+            }
+            settle = timer
+            RunLoop.main.add(timer, forMode: .common)
+        }
+    }
+    private func renderStatus(fading: Bool = false) {
         let next = progress.visible(awaitingDecision: decision != nil)
         if next == .waiting && settle != nil { return }
         settle?.invalidate(); settle = nil
-        border.show(next.active)
+        if next != displayed || next.active {
+            border.show(next.active, fading: fading && next == .waiting)
+        }
         guard next != displayed else { return }
         displayed = next
-        if (!next.active && next != .waiting) || next == .watching || next == .delay {
+        if (!next.active && next != .waiting) || next == .watching || next == .delay || next == .thinking {
             activity.clear()
         }
         let attention = next == .decision || next == .confirmation || next == .locked
@@ -221,7 +253,7 @@ final class AgentDesktopWindow: NSObject, NSWindowDelegate {
         activity.clear()
         moves.refresh(force: true)
         decision = answer
-        renderStatus()
+        work(nil)
         let title = proposal.title == "Untitled window" ? strings.text("Untitled window")
             : String(proposal.title.replacingOccurrences(of: "\n", with: " ").prefix(80))
         let appName = String(proposal.app.name.prefix(48))
@@ -364,6 +396,7 @@ final class AgentDesktopWindow: NSObject, NSWindowDelegate {
         if minimizeAfterFullScreen { minimizeAfterFullScreen = false; window?.miniaturize(nil) }
     }
     func close() {
+        expiry?.invalidate(); expiry = nil
         settle?.invalidate(); settle = nil
         border.show(false)
         decision = nil

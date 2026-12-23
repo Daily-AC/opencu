@@ -219,6 +219,7 @@ export class AgentDesktopRuntime {
     this.#failure ??= cause;
     this.#state = this.#personStop ? 'stopped' : 'failed';
   };
+  preview(params) { this.#mac?.preview(params); }
   async call(method, args = {}, signal) {
     if (this.#mac) return await this.#mac.call(method, args, signal);
     const run = this.#tail.then(async () => {

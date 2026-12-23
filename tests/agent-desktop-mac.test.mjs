@@ -31,6 +31,7 @@ function fixture(t, options = {}) {
         if (options.wait && config.agentDesktop) { waiting = deferred(); return await waiting.promise; }
         return { content: [{ type: 'text', text: config.agentDesktop ? 'desktop' : 'normal' }] };
       },
+      preview(sequence, active) { calls.push(['hint', sequence, active]); },
       stopByPerson() {
         stopped = true; phase = 'stopped';
         config.onDesktopEvent?.({ state: phase, generation: 2, stoppedByPerson: true });
@@ -235,4 +236,25 @@ test('a reduced read does not invent missing consent for a different admitted ap
   // the reduced app must not block that request with someone else's consent error.
   await assert.rejects(f.runtime.call('click', { app: 'fixture', element_index: 1 }), { code: 'OBSERVATION_REQUIRED' });
   assert.equal(f.calls.filter(call => call.method === 'click' && call.params.app === 'fixture').length, 1);
+});
+
+test('a preview notification cannot start, prolong or follow a different desktop', async t => {
+  const a = fixture(t, { idleMs: 80 }), b = fixture(t);
+  const start = await a.control('start');
+  const hint = { preview: start._meta['opencu/preview'], sequence: 1, active: true };
+  b.runtime.preview(hint);
+  await b.control('start');
+  b.runtime.preview(hint);
+  assert.equal(b.calls.some(([kind]) => kind === 'hint'), false);
+  const interval = setInterval(() => a.runtime.preview(hint), 10);
+  try {
+    await new Promise(resolve => setTimeout(resolve, 230));
+    assert.ok(a.calls.some(([kind]) => kind === 'hint'));
+    assert.equal(json(await a.control('status')).state, 'inactive');
+    const next = await a.control('start');
+    assert.notEqual(next._meta['opencu/preview'], hint.preview);
+    const before = a.calls.length;
+    a.runtime.preview(hint);
+    assert.equal(a.calls.length, before);
+  } finally { clearInterval(interval); }
 });

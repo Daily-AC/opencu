@@ -569,6 +569,15 @@ final class SubprocessWorkerChannel: WorkerBackendChannel, @unchecked Sendable {
 // MARK: - WorkerSession (exact port of src/opencu-runtime.mjs)
 
 actor WorkerSession {
+    nonisolated let previewID = UUID().uuidString
+
+    // A hint must not start a worker, queue behind a tool or extend its lifetime.
+    func preview(sequence: Int64, active: Bool) {
+        guard agentDesktop, !closing, let channel, channel.isAlive else { return }
+        let hint: Arguments = ["method": "agent_desktop_preview", "params": ["sequence": sequence, "active": active]]
+        if let data = try? JSONSerialization.data(withJSONObject: hint) { try? channel.sendLine(data) }
+    }
+
     private static let personStopCodes: Set<String> = ["STOPPED_BY_PERSON", "USER_STOPPED"]
     private static let inputMethods: Set<String> = [
         "click", "drag", "paste", "press_key", "type_text", "scroll",
@@ -1389,6 +1398,12 @@ actor SessionRuntime {
         state = personStop != nil ? "stopped" : event.state
     }
 
+    func preview(id: String, sequence: Int64, active: Bool) async {
+        guard !closing, stoppingTask == nil, state == "running", personStop == nil, failure == nil,
+              let desktop, id == desktop.previewID else { return }
+        await desktop.preview(sequence: sequence, active: active)
+    }
+
     private static func jsonReply(_ value: Arguments) -> MCPProtocol.ToolResult {
         let data = (try? JSONSerialization.data(withJSONObject: value, options: [])) ?? Data("{}".utf8)
         return MCPProtocol.ToolResult(content: [["type": "text", "text": String(decoding: data, as: UTF8.self)]], isError: false, meta: nil)
@@ -1444,7 +1459,9 @@ actor SessionRuntime {
             throw OpenCUError("OBSERVATION_REQUIRED", "The desktop changed. Read fresh app state before input.")
         }
         if method == "agent_desktop" {
-            return try await desktopStart(cancel: cancel)
+            var result = try await desktopStart(cancel: cancel)
+            if state == "running", let desktop { result.meta = ["opencu/preview": desktop.previewID] }
+            return result
         }
         let target = desktop ?? normalSession()
         do {
@@ -1802,6 +1819,11 @@ enum MCPServer {
                         if let reqID = params["requestId"], let key = MCPProtocol.requestKey(for: reqID) {
                             activeCancels.cancel(key: key)
                         }
+                    } else if method == "notifications/opencu/preview", params.count == 3,
+                              let id = params["preview"] as? String, id.utf8.count == 36,
+                              let sequence = MCPProtocol.asSafeInt(params["sequence"]), sequence > 0,
+                              let active = MCPProtocol.asBool(params["active"]) {
+                        Task { await runtime.preview(id: id, sequence: sequence, active: active) }
                     }
                     continue
                 }

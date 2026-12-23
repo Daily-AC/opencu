@@ -226,6 +226,8 @@ struct MCPRuntimeTests {
                     let method = req["method"] as? String ?? ""
                     let params = req["params"] as? Arguments ?? [:]
                     switch method {
+                    case "agent_desktop_preview":
+                        expect(req["id"] == nil && params.count == 2, "one-way hint carries only a flag and sequence")
                     case "agent_desktop_start":
                         channel.emit(["id": id, "result": ["state": "running", "stoppedByPerson": false, "parentLocked": false]])
                     case "agent_desktop_status":
@@ -269,7 +271,8 @@ struct MCPRuntimeTests {
             idleSeconds: 0.08
         )
 
-        // Lazy: zero workers started before first call!
+        // Lazy: even a stray host notification cannot launch a worker.
+        await runtime.preview(id: UUID().uuidString, sequence: 1, active: true)
         expect(testState.withLock { testState.channels.isEmpty }, "no worker started before first call")
         let firstRead = try! await runtime.call("get_app_state", args: ["app": "Fixture"])
         expect((firstRead.content[0]["text"] as? String)?.contains("[1] button Press") == true, "first read returns full tree")
@@ -279,7 +282,11 @@ struct MCPRuntimeTests {
         expect((thirdRead.content[0]["text"] as? String)?.contains("[1] button Press") == true, "disableDiff expands full tree")
 
         // Start agent desktop, verify out-of-band cancellation, then idle watchdog
-        _ = try! await runtime.call("agent_desktop", args: ["action": "start"])
+        let started = try! await runtime.call("agent_desktop", args: ["action": "start"])
+        let preview = started.meta!["opencu/preview"] as! String
+        let firstDesktop = testState.withLock { testState.channels.last! }
+        await runtime.preview(id: preview, sequence: 1, active: true)
+        expect(firstDesktop.received.last?["method"] as? String == "agent_desktop_preview", "hint reaches live worker")
         let cancelToken = MCPCancellationToken()
         let pendingTask = Task {
             try await runtime.call("get_app_state", args: ["app": "HoldConsent"], cancel: cancelToken)
@@ -289,8 +296,11 @@ struct MCPRuntimeTests {
         _ = try? await pendingTask.value
         expect(testState.withLock { !testState.cancelledIDs.isEmpty }, "out-of-band agent_desktop_cancel delivered")
 
-        // Wait for 80ms idle watchdog to stop the unused desktop
-        try? await Task.sleep(nanoseconds: 220_000_000)
+        // Preview traffic must not postpone the 80ms idle watchdog.
+        for i in 2...12 {
+            await runtime.preview(id: preview, sequence: Int64(i), active: i.isMultiple(of: 2))
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
         do {
             _ = try await runtime.call("get_app_state", args: ["app": "Fixture"])
             expect(false, "expected AGENT_DESKTOP_IDLE_STOPPED")
@@ -301,6 +311,9 @@ struct MCPRuntimeTests {
         // Restart desktop and trigger STOPPED_BY_PERSON event latch
         _ = try! await runtime.call("agent_desktop", args: ["action": "start"])
         let deskChannel = testState.withLock { testState.channels.last! }
+        await runtime.preview(id: preview, sequence: 13, active: true)
+        expect(!deskChannel.received.contains { $0["method"] as? String == "agent_desktop_preview" },
+               "late hint from an earlier desktop ignored")
         deskChannel.emit(["event": "agent_desktop", "state": "stopped", "generation": 9, "stoppedByPerson": true, "parentLocked": false])
         try? await Task.sleep(nanoseconds: 30_000_000)
         for method in ["list_apps", "get_app_state", "click"] {

@@ -32,6 +32,50 @@ export default function opencu(pi: ExtensionAPI) {
   // Pi marks thrown errors correctly but otherwise replaces their content with text.
   const errors = new Map<string, { content: (TextContent | ImageContent)[]; details: unknown }>();
 
+  // A preview belongs to this one stdio connection and desktop lifetime.
+  // Never serialize Pi events: even an end event can contain the entire block.
+  let preview: string | undefined;
+  let sequence = 0;
+  let streaming = false;
+  let abort: AbortSignal | undefined;
+  const thinking = new Set<number>();
+
+  function indicate(active: boolean) {
+    if (!preview || !client || failure || closing) return;
+    void client.notification({
+      method: 'notifications/opencu/preview',
+      params: { preview, sequence: ++sequence, active },
+    }).catch(() => {}); // Cosmetic only. Never retry, reconnect or pace tools.
+  }
+
+  function resetMessage() {
+    streaming = false;
+    abort?.removeEventListener('abort', resetMessage);
+    abort = undefined;
+    if (thinking.size) indicate(false);
+    thinking.clear();
+  }
+
+  pi.on('message_start', (_event, ctx) => {
+    resetMessage();
+    if (!preview || ctx.signal?.aborted) return;
+    streaming = true;
+    abort = ctx.signal;
+    abort?.addEventListener('abort', resetMessage, { once: true });
+  });
+  pi.on('message_update', ({ assistantMessageEvent: event }) => {
+    if (!streaming || (event.type !== 'thinking_start' && event.type !== 'thinking_end')) return;
+    const index = event.contentIndex;
+    if (!Number.isSafeInteger(index) || index < 0) return;
+    const wasActive = thinking.size > 0;
+    if (event.type === 'thinking_start') thinking.add(index);
+    else thinking.delete(index);
+    if (wasActive !== (thinking.size > 0)) indicate(!wasActive);
+  });
+  pi.on('message_end', resetMessage);
+  pi.on('turn_end', resetMessage);
+  pi.on('agent_end', resetMessage);
+
   function active() {
     if (failure) throw failure;
     if (closing) throw new Error('OpenCU connection is closed; no operation was sent.');
@@ -44,6 +88,8 @@ export default function opencu(pi: ExtensionAPI) {
       transport.stderr?.resume(); // Drain diagnostics without writing to pi's protocol/UI.
       client = new Client({ name: 'opencu-pi', version: '0.9.3' });
       client.onclose = () => {
+        preview = undefined;
+        resetMessage();
         if (!closing) failure ??= new Error('OpenCU disconnected. No operation was retried; automatic reconnection is disabled.');
       };
       await client.connect(transport);
@@ -64,13 +110,24 @@ export default function opencu(pi: ExtensionAPI) {
               const run = tail.then(async () => {
                 await connect();
                 active();
+                resetMessage();
+                const desktop = tool.name === 'agent_desktop' ? (params as { action?: string }).action : undefined;
+                if (desktop === 'start' || desktop === 'stop') preview = undefined;
                 const result = await client!.callTool(
                   { name: tool.name, arguments: params }, undefined,
                   // run_actions can contain sixteen 30-second holds plus observation.
                   { signal, timeout: 600_000 },
                 );
                 const content = result.content.filter(block => block.type === 'text' || block.type === 'image');
+                if (desktop === 'start' && !result.isError && !closing && !failure) {
+                  const id = result._meta?.['opencu/preview'];
+                  if (typeof id === 'string' && id.length === 36) preview = id;
+                }
                 const details = { _meta: result._meta };
+                if (details._meta?.['opencu/preview'] !== undefined) {
+                  details._meta = { ...details._meta };
+                  delete details._meta['opencu/preview'];
+                }
                 if (result.isError) {
                   const text = content.filter(block => block.type === 'text').map(block => block.text).join('\n');
                   const error = new Error(text || 'OpenCU tool failed.');
@@ -110,6 +167,8 @@ export default function opencu(pi: ExtensionAPI) {
     return { ...original, isError: true };
   });
   pi.on('session_shutdown', () => {
+    resetMessage();
+    preview = undefined;
     closing = true;
     shutdown ??= (async () => {
       await ready?.catch(() => {});

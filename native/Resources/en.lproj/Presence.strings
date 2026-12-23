@@ -63,6 +63,8 @@
 "Reading the window" = "Reading the window";
 "Agent is operating" = "Agent is operating";
 "Moving the window" = "Moving the window";
+"Thinking" = "Thinking";
+"Wait timed out" = "Wait timed out";
 "Waiting for a change" = "Waiting for a change";
 "Waiting on a timer" = "Waiting on a timer";
 "Stopping…" = "Stopping…";

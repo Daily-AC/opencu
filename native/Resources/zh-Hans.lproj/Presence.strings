@@ -63,6 +63,8 @@
 "Reading the window" = "正在读取窗口";
 "Agent is operating" = "Agent 正在操作";
 "Moving the window" = "正在移入窗口";
+"Thinking" = "思考中";
+"Wait timed out" = "等待超时";
 "Waiting for a change" = "等待画面变化";
 "Waiting on a timer" = "定时等待中";
 "Stopping…" = "正在停止…";

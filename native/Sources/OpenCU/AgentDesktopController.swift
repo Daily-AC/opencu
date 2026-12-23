@@ -309,8 +309,17 @@ final class AgentDesktopController {
         guard state.ready, inputPause == nil, !Task.isCancelled else { return }
         window.work(operation)
     }
-    func finishWork(coalesce: Bool) {
-        if coalesce { window.settleWork() } else { window.work(nil) }
+    func finishWork(completed: Bool, timedOut: Bool) {
+        window.finishWork(completed: completed, timedOut: timedOut)
+    }
+    private var lastPreviewSequence: Int64 = 0
+    func preview(sequence: Int64, active: Bool) {
+        // The MCP reader dispatches notifications concurrently. A late start
+        // must never resurrect a block that has already ended.
+        guard sequence > lastPreviewSequence else { return }
+        lastPreviewSequence = sequence
+        guard state.ready, inputPause == nil, consent.pending == nil else { return }
+        window.thinking(active)
     }
     func endSupervision() {
         window.status(.stopping)

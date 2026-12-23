@@ -563,6 +563,12 @@ export class OpenCURuntime {
     return run;
   }
 
+  // One-way, best effort. Never start a worker or create a timeout for a hint.
+  preview(sequence, active) {
+    if (!this.#agentDesktop || this.#closing || !this.#child?.stdin.writable) return;
+    this.#child.stdin.write(JSON.stringify({ method: 'agent_desktop_preview', params: { sequence, active } }) + '\n');
+  }
+
   async desktopControl(action, params = {}, signal) {
     if (this.#platform !== 'darwin' || !['start', 'stop', 'status'].includes(action)) throw new Error('Invalid native desktop control');
     return await this.#request(`agent_desktop_${action}`, params, signal, action !== 'start');

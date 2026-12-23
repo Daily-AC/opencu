@@ -43,6 +43,8 @@ window. Your cursor stays where it is and the app in front keeps the keyboard.
 a virtual display (macOS) or in a separate session (Windows), which you watch in an
 ordinary window. The [Mac preview](docs/macos.md) shows where input lands,
 when OpenCU is reading or waiting for a change, and when it needs your decision.
+The [Pi adapter](adapters/pi/README.md) also shows **Thinking** during reported
+reasoning blocks. Ordinary gaps show **Waiting for the next step**.
 By default OpenCU asks before moving a window. In the preview or `opencu setup`,
 you can allow future moves across apps, agents and sessions on this Mac and
 switch back to asking at any time.

@@ -1,4 +1,5 @@
 import { appendFileSync, readFileSync } from 'node:fs';
+import { z } from 'zod';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
@@ -10,6 +11,9 @@ process.stderr.write('fixture diagnostics must not reach pi stdout\n');
 const server = new Server({ name: 'pi-fixture', version: '1' }, {
   capabilities: { tools: {} }, instructions: config.instructions,
 });
+server.setNotificationHandler(z.object({
+  method: z.literal('notifications/opencu/preview'), params: z.record(z.string(), z.unknown()),
+}), ({ params }) => log({ event: 'preview', params }));
 server.setRequestHandler(ListToolsRequestSchema, async request => {
   log({ event: 'list', params: request.params });
   const index = Number(request.params?.cursor ?? 0);

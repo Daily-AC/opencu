@@ -43,13 +43,15 @@ enum AgentDesktopStatusText: String, CaseIterable {
     case reading = "Reading the window"
     case operating = "Agent is operating"
     case moving = "Moving the window"
+    case thinking = "Thinking"
+    case timedOut = "Wait timed out"
     case watching = "Waiting for a change"
     case delay = "Waiting on a timer"
     case stopping = "Stopping…"
 
     var active: Bool {
         switch self {
-        case .reading, .operating, .moving, .watching, .delay: return true
+        case .reading, .operating, .moving, .watching, .delay, .thinking: return true
         default: return false
         }
     }
@@ -70,6 +72,14 @@ struct DesktopProgress {
     mutating func work(_ status: AgentDesktopStatusText?) {
         guard availability == .watchOnly else { return }
         operation = status
+    }
+
+    // An interrupted hint never resumes behind a real tool or decision.
+    mutating func thinking(_ active: Bool) -> Bool {
+        let canStart = operation == nil || operation == .timedOut
+        guard availability == .watchOnly, active ? canStart : operation == .thinking else { return false }
+        operation = active ? .thinking : nil
+        return true
     }
 
     func visible(awaitingDecision: Bool) -> AgentDesktopStatusText {

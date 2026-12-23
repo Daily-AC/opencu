@@ -197,16 +197,17 @@ running workers. It leaves already admitted windows in place. Both modes return
 eligible moved windows on stop. Neither changes system permissions, background
 input eligibility, host approvals or a previous refusal.
 
-In the preview, blue edges mark active OpenCU work. The bottom line distinguishes
-window reads and moves, input, timed delays and waits for a screen change. The
-blue motion stops when a local decision or system prompt needs attention. You can
-stop the desktop using the existing Stop button. There is no remote takeover
-control. Reduce Motion keeps the border still.
+The bottom line distinguishes window reads, moves, input, timed delays,
+waits for screen changes and wait timeouts. **Waiting for the next step**
+means there is no current operation to show. The blue border fades over
+1.8 seconds, then the preview stays still. Activity can interrupt the fade.
+Reduce Motion keeps the active border still and skips both the text sweep
+and the fade. The existing Stop button remains available.
 
-**Waiting for the next step** means no native operation is running. A host may
-be planning, idle, or doing something elsewhere. OpenCU receives no model thinking
-or task-completion signal. The indicator never interprets a gap as either.
-A completed tool call says nothing about completion of the whole task.
+[Pi](../adapters/pi/README.md) can report the start and end of a reasoning
+block. Only then does the preview say **Thinking**. A tool, a request for a
+decision, a pause or a stop takes precedence. Silence never implies thinking
+or completion. A host that sends no signals needs no configuration.
 Only the local authorization card identifies the window being requested.
 
 The preview briefly marks input sent by OpenCU. Its pointer moves on mouse-down,

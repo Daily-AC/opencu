@@ -107,6 +107,12 @@ final class Engine {
         }
     }
 
+    func preview(_ args: Arguments) {
+        guard args.count == 2, let sequence = MCPProtocol.asSafeInt(args["sequence"]),
+              let active = MCPProtocol.asBool(args["active"]) else { return }
+        desktopOwner?.preview(sequence: sequence, active: active)
+    }
+
     func control(_ method: String, _ args: Arguments) async throws -> Any {
         if method == "agent_desktop_cancel" || method == "cancel_request" {
             if let id = args["requestID"] as? String {
@@ -173,17 +179,19 @@ final class Engine {
         activeSensitive = ownsDesktop || method == "agent_desktop_start" || PresenceState.requiresPermissionToContinue(method, screenshot: screenshot)
         let task = Task { try await self.perform(method, args) }
         activeTask = task
-        var coalesce = false
+        var completed = false, timedOut = false
         defer {
             activeTask = nil; activeSensitive = false
-            desktopOwner?.finishWork(coalesce: coalesce)
+            desktopOwner?.finishWork(completed: completed, timedOut: timedOut)
         }
         do {
             let value = try await task.value
             try requireAllowed(method, screenshot: screenshot)
-            coalesce = !task.isCancelled && method != "wait_for_change" && method != "run_actions"
+            completed = !task.isCancelled
+            timedOut = method == "wait_for_change" && (value as? Arguments)?["reason"] as? String == "timeout"
             return value
         } catch {
+            timedOut = (error as? OpenCUError)?.code == "WAIT_TIMEOUT"
             // A rejected target or stale observation can fail before input.perform.
             if appCall { desktopOwner?.clearActivity() }
             try requireAllowed(method, screenshot: screenshot)
@@ -848,11 +856,15 @@ struct OpenCUMain {
             if stopping { break }
             guard line.utf8.count <= 4_194_304, let data = line.data(using: .utf8),
                   let request = try? JSONSerialization.jsonObject(with: data) as? Arguments,
-                  request["id"] != nil else {
+                  request["id"] != nil || request["method"] as? String == "agent_desktop_preview" else {
                 _ = emit(["id": NSNull(), "error": ["code": "INVALID_REQUEST", "message": "Expected a JSON object with id, method and params."]])
                 continue
             }
             let method = request["method"] as? String ?? ""
+            if method == "agent_desktop_preview", request["id"] == nil {
+                if let params = request["params"] as? Arguments { engine.preview(params) }
+                continue
+            }
             if ["agent_desktop_status", "agent_desktop_stop", "agent_desktop_cancel", "cancel_request"].contains(method) {
                 let key = UUID()
                 controls[key] = Task { await respond(request, control: true); controls.removeValue(forKey: key) }

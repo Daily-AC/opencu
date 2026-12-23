@@ -1,7 +1,7 @@
 # OpenCU for pi
 
 This extension bridges OpenCU's local MCP server to
-`@earendil-works/pi-coding-agent` (tested with pi 0.83). Build OpenCU and install
+`@earendil-works/pi-coding-agent` (tested with pi 0.83 and 1.5.2). Build OpenCU and install
 its npm dependencies first, as described in the repository README.
 
 From the OpenCU checkout:
@@ -23,6 +23,22 @@ JSON schemas. It appends server instructions to the current system prompt on
 each turn, preserving custom prompts and `--append-system-prompt`. Text and
 images reach pi as tool content; MCP errors become pi tool errors with their
 original content. No extension diagnostics are printed to stdout.
+
+### macOS preview
+
+Starting an agent desktop binds the preview to this extension's MCP connection.
+Pi 1.5.2 emits reasoning block boundaries through `message_update`. The adapter
+uses only the event type and block index. The first open block starts **Thinking**
+and the last end clears it. No reasoning text or deltas are forwarded.
+
+The server supplies a per-desktop identifier in the start result's `_meta`.
+A one-way `notifications/opencu/preview` carries that identifier, a sequence
+number and a boolean. This is not a tool. Hints cannot start a desktop, extend
+its idle timeout or authorize input. An interrupted message clears the hint.
+The preview also drops it after 90 seconds if the host misses the end.
+Other providers and older servers work without this optional feedback.
+
+### Server command
 
 The default command uses pi's Node executable to run `src/server.mjs`, resolved
 relative to the extension file, independently of the working directory. Override
