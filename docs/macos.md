@@ -197,6 +197,18 @@ running workers. It leaves already admitted windows in place. Both modes return
 eligible moved windows on stop. Neither changes system permissions, background
 input eligibility, host approvals or a previous refusal.
 
+In the preview, blue edges mark active OpenCU work. The bottom line distinguishes
+window reads and moves, input, timed delays and waits for a screen change. The
+blue motion stops when a local decision or system prompt needs attention. You can
+stop the desktop using the existing Stop button. There is no remote takeover
+control. Reduce Motion keeps the border still.
+
+**Waiting for the next step** means no native operation is running. A host may
+be planning, idle, or doing something elsewhere. OpenCU receives no model thinking
+or task-completion signal. The indicator never interprets a gap as either.
+A completed tool call says nothing about completion of the whole task.
+Only the local authorization card identifies the window being requested.
+
 The preview briefly marks input sent by OpenCU. Its pointer moves on mouse-down,
 contracts while pressed and follows actual drag samples. After release a short
 ring marks the actual target, even if the pointer is still moving. At the edges
@@ -217,7 +229,7 @@ it. macOS chooses where such unmoved windows go when the virtual display is
 removed. Declined or previously returned windows cannot inherit admission.
 
 Move once permits that exact window's move and its disclosed return on stop,
-close or MCP EOF. Every new move asks again. All input is restricted to admitted
+close or MCP EOF. New moves ask again by default. All input is restricted to admitted
 windows still on the virtual monitor; `activate_app` is refused there. Return all
 moved windows with the preview's or menu-bar **Stop**. To return just one, use that app's
 own **Window > Move to** command for your display: activate the app first, or the

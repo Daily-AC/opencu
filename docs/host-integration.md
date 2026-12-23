@@ -284,7 +284,11 @@ here card. Agent arguments cannot approve it. A person may enable **Always allow
 moves to the agent display** in the preview or setup. Workers read this local
 setting for each new move across callers and sessions. It only removes that card
 for ordinary background windows. A pending card still requires a decision.
-Local pointer and action feedback never enters MCP images or the tool response. A decline/expiry returns text-only
+Local pointer and action feedback never enters MCP images or the tool response.
+The status line reflects the native operation, including standalone and inline
+waits. In desktop mode even a wait-only batch requires a fresh observation of an
+admitted window. The monitor, a progress token and an open connection supply no
+model lifecycle information. No host changes are needed. A decline/expiry returns text-only
 reduced state (`_meta["opencu/agentDesktop"].windowState`); mutations are refused with
 `AGENT_DESKTOP_CONSENT_REQUIRED`. Internal reads and batch final reads never prompt.
 Do not replay an input after consent or after a timeout. A host may cancel the

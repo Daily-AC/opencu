@@ -33,6 +33,12 @@ final class AgentDesktopWindow: NSObject, NSWindowDelegate {
     private var window: NSWindow?
     private let image = NSImageView()
     let activity = AgentDesktopActivityView()
+    private let border = AgentDesktopBorder()
+    private var progress = DesktopProgress()
+    private var displayed: AgentDesktopStatusText?
+    private var settle: Timer?
+    private let indicator = NSImageView()
+    private lazy var caption = NSTextField(labelWithString: strings.text(AgentDesktopStatusText.starting.rawValue))
     private lazy var message = NSTextField(wrappingLabelWithString: strings.text(AgentDesktopStatusText.starting.rawValue))
     private lazy var moves = WindowMoveControl(strings: strings)
     private lazy var allow = FirstMouseButton(title: strings.text("Move once"), target: nil, action: nil)
@@ -41,6 +47,7 @@ final class AgentDesktopWindow: NSObject, NSWindowDelegate {
     private lazy var clean = symbolButton(strings.text("Clean view"), #selector(toggleClean))
     private let bar = NSStackView()
     private let controls = NSStackView()
+    private let spacer = NSView()
     /// Title-bar backing shown on hover in the clean view. A subview, so showing it does
     /// not rebuild the title bar or its tracking areas (toggling transparency flickered).
     private let shade = NSVisualEffectView()
@@ -57,7 +64,9 @@ final class AgentDesktopWindow: NSObject, NSWindowDelegate {
 
     private var keepOnTop: Bool { defaults.bool(forKey: Self.keepOnTopKey) }
     /// A pending consent always shows its card and buttons.
-    private var cleanActive: Bool { defaults.bool(forKey: Self.cleanViewKey) && decision == nil }
+    private var cleanActive: Bool {
+        defaults.bool(forKey: Self.cleanViewKey) && decision == nil && displayed != .confirmation && displayed != .locked
+    }
 
     func show() throws {
         guard let screen = NSScreen.screens.first else {
@@ -79,6 +88,12 @@ final class AgentDesktopWindow: NSObject, NSWindowDelegate {
         window.delegate = self
         image.imageScaling = .scaleProportionallyUpOrDown
         image.toolTip = strings.text(AgentDesktopStatusText.watchOnly.rawValue)
+        border.isHidden = true
+        border.frame = image.bounds
+        border.autoresizingMask = [.width, .height]
+        border.wantsLayer = true
+        border.setAccessibilityElement(false)
+        image.addSubview(border)
         activity.frame = image.bounds
         activity.autoresizingMask = [.width, .height]
         activity.wantsLayer = true
@@ -95,9 +110,15 @@ final class AgentDesktopWindow: NSObject, NSWindowDelegate {
         let stop = FirstMouseButton(title: strings.text("Stop"), target: self, action: #selector(stop))
         let buttons = NSStackView(views: [allow, decline, stop])
         buttons.orientation = .horizontal
-        controls.setViews([moves, buttons], in: .leading)
+        spacer.setContentHuggingPriority(.init(1), for: .horizontal)
+        controls.setViews([moves, spacer, buttons], in: .leading)
         controls.spacing = 8
-        bar.setViews([message, controls], in: .top)
+        caption.font = .systemFont(ofSize: 13, weight: .medium)
+        indicator.image = NSImage(systemSymbolName: "circle.fill", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 8, weight: .regular))
+        let statusRow = NSStackView(views: [indicator, caption])
+        statusRow.spacing = 6
+        bar.setViews([statusRow, message, controls], in: .top)
         bar.orientation = .vertical; bar.alignment = .leading; bar.spacing = 8
         bar.edgeInsets = NSEdgeInsets(top: 10, left: 16, bottom: 12, right: 16)
         bar.setContentCompressionResistancePriority(.required, for: .vertical)
@@ -135,6 +156,8 @@ final class AgentDesktopWindow: NSObject, NSWindowDelegate {
         window.addTitlebarAccessoryViewController(accessory)
         self.accessory = accessory
         self.window = window
+        progress = DesktopProgress()
+        displayed = nil
         applyKeepOnTop(); clearConsent()
         window.orderFrontRegardless() // Shown without activating OpenCU or taking focus.
         window.layoutIfNeeded(); reportPictureSize()
@@ -154,12 +177,51 @@ final class AgentDesktopWindow: NSObject, NSWindowDelegate {
     func clearFrame() { activity.clear(); image.image = nil }
     func status(_ status: AgentDesktopStatusText) {
         moves.refresh()
-        if decision == nil { setMessage(status == .watchOnly ? "" : strings.text(status.rawValue)) }
+        let wasClean = cleanActive
+        progress.update(status)
+        renderStatus()
+        if wasClean != cleanActive { applyClean() }
     }
+    func work(_ work: AgentDesktopStatusText?) {
+        settle?.invalidate(); settle = nil
+        progress.work(work)
+        renderStatus()
+    }
+    /// An input and the automatic reread are separate native calls. Stop the
+    /// animation immediately, but avoid a one-frame idle flash between them.
+    func settleWork() {
+        guard displayed == .operating || displayed == .reading else { work(nil); return }
+        progress.work(nil)
+        border.pause()
+        settle?.invalidate()
+        let timer = Timer(timeInterval: 0.10, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.work(nil) }
+        }
+        settle = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+    private func renderStatus() {
+        let next = progress.visible(awaitingDecision: decision != nil)
+        if next == .waiting && settle != nil { return }
+        settle?.invalidate(); settle = nil
+        border.show(next.active)
+        guard next != displayed else { return }
+        displayed = next
+        if (!next.active && next != .waiting) || next == .watching || next == .delay {
+            activity.clear()
+        }
+        let attention = next == .decision || next == .confirmation || next == .locked
+        caption.stringValue = strings.text(next.rawValue)
+        caption.textColor = next == .waiting ? .secondaryLabelColor : .labelColor
+        indicator.contentTintColor = attention ? .systemOrange : next.active ? .systemBlue : .tertiaryLabelColor
+    }
+    func windowDidMiniaturize(_ notification: Notification) { border.show(false) }
+    func windowDidDeminiaturize(_ notification: Notification) { renderStatus() }
     func ask(_ proposal: AgentDisplay.Proposal, answer: @escaping (Bool) -> Void) {
         activity.clear()
         moves.refresh(force: true)
         decision = answer
+        renderStatus()
         let title = proposal.title == "Untitled window" ? strings.text("Untitled window")
             : String(proposal.title.replacingOccurrences(of: "\n", with: " ").prefix(80))
         let appName = String(proposal.app.name.prefix(48))
@@ -175,7 +237,8 @@ final class AgentDesktopWindow: NSObject, NSWindowDelegate {
     func clearConsent() {
         decision = nil; allow.isHidden = true; decline.isHidden = true
         applyClean()
-        setMessage(strings.text(AgentDesktopStatusText.waiting.rawValue))
+        setMessage("")
+        renderStatus()
     }
     private func setMessage(_ text: String) {
         message.isHidden = text.isEmpty
@@ -194,6 +257,7 @@ final class AgentDesktopWindow: NSObject, NSWindowDelegate {
         let width = window.contentLayoutRect.width - 32
         message.preferredMaxLayoutWidth = width
         let stacked = decision != nil || width < 350
+        spacer.isHidden = stacked
         controls.orientation = stacked ? .vertical : .horizontal
         controls.alignment = stacked ? .leading : .centerY
         moves.preferredWidth = stacked ? width : width - 80
@@ -300,6 +364,8 @@ final class AgentDesktopWindow: NSObject, NSWindowDelegate {
         if minimizeAfterFullScreen { minimizeAfterFullScreen = false; window?.miniaturize(nil) }
     }
     func close() {
+        settle?.invalidate(); settle = nil
+        border.show(false)
         decision = nil
         window?.delegate = nil
         window?.close(); window = nil

@@ -263,6 +263,15 @@ try {
   await check(2, async () => {
     await ask('Ready for automatic background input to Fixture restored. Leave pointer and foreground unchanged after yes.');
     await guarded(async () => {
+      await client.call('get_app_state', { app: c.app, disableDiff: true });
+      // A standalone wait and a wait-only batch each need their own admitted
+      // generation, even when the preceding call did not perform input.
+      const timeout = await client.call('wait_for_change', {
+        app: c.app, textAppears: ['Absent fixture sentinel'], timeoutMs: 250,
+      });
+      assert.equal(timeout._meta['opencu/wait'].matched, false);
+      assert.equal(timeout._meta['opencu/wait'].reason, 'timeout');
+      await client.call('run_actions', { app: c.app, actions: [{ method: 'wait', ms: 120 }] });
       let reply = await client.call('get_app_state', { app: c.app, includeScreenshot: true, disableDiff: true });
       const image = reply.content.find(item => item.type === 'image'); assert.ok(image);
       const bytes = Buffer.from(image.data, 'base64'), size = imageSize(bytes); assert.ok(size);

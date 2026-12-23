@@ -59,7 +59,7 @@ final class AgentDesktopController {
         state.invalidate(); observedGeneration = nil; observedFrame = nil; onInvalidate?(); event()
     }
     private func transition(_ phase: AgentDesktopPhase) {
-        if phase != .running { clearActivity() }
+        if phase == .failed || phase == .stopping || phase == .stopped { endSupervision() }
         state.change(phase); observedGeneration = nil; onInvalidate?(); event()
     }
     private func requireUnlocked(checkDialog: Bool = true) throws {
@@ -72,13 +72,14 @@ final class AgentDesktopController {
         if state.lock(locked) {
             observedGeneration = nil; onInvalidate?(); event()
             consent.cancel(); consentAnswer = false; window.clearConsent()
-            if locked { window.clearFrame() }
+            if locked { window.clearFrame(); window.status(.locked) }
         }
         if locked { throw OpenCUError("SCREEN_LOCKED", "macOS is locked. Unlock and read fresh state before continuing.") }
         let front = NSWorkspace.shared.frontmostApplication
         if checkDialog && ["UserNotificationCenter", "SecurityAgent"].contains(front?.bundleURL?.deletingPathExtension().lastPathComponent ?? "") {
             let error = OpenCUError("AGENT_DISPLAY_PERSON_ACTIVE", "A macOS confirmation is in the foreground. This operation was refused; the desktop and its admitted windows remain. No input was replayed.")
             inputPause = error
+            window.status(.confirmation)
             throw error
         }
         if checkDialog { inputPause = nil }
@@ -166,7 +167,7 @@ final class AgentDesktopController {
         failure = error; transition(.failed); cancelConsent(); onFailure?()
     }
     func latchPersonStop() {
-        clearActivity()
+        endSupervision()
         state.stopByPerson(); failure = AgentDesktopState.stopError
         cancelConsent(); observedGeneration = nil; onInvalidate?(); event()
     }
@@ -227,6 +228,7 @@ final class AgentDesktopController {
             try Task.checkCancellation(); try requireUnlocked(); try state.requireRunning()
             try display.validateProposal(proposal)
             moving = true
+            if proposal.requiresMove { work(.moving) }
             defer { moving = false }
             invalidate()
             do {
@@ -302,6 +304,18 @@ final class AgentDesktopController {
         window.activity.show(action, point: point, display: frame)
     }
     func clearActivity() { window.activity.clear() }
+
+    func work(_ operation: AgentDesktopStatusText?) {
+        guard state.ready, inputPause == nil, !Task.isCancelled else { return }
+        window.work(operation)
+    }
+    func finishWork(coalesce: Bool) {
+        if coalesce { window.settleWork() } else { window.work(nil) }
+    }
+    func endSupervision() {
+        window.status(.stopping)
+        clearActivity()
+    }
     /// Per-key pauses keep stop/lock/generation checks, not window enumeration/AX.
     func requireContinuation() throws {
         if desktopLocked() { throw OpenCUError("SCREEN_LOCKED", "macOS is locked. Read fresh state after unlocking.") }

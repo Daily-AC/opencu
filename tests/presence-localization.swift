@@ -54,7 +54,39 @@ struct PresenceLocalizationChecks {
         for status in AgentDesktopStatusText.allCases {
             expect(english[status.rawValue] != nil && chinese[status.rawValue] != nil, "Every host status/pause has both translations")
             expect(zh.text(status.rawValue) != en.text(status.rawValue), "Host status must not remain English")
+            expect(!zh.text(status.rawValue).contains("%") && !en.text(status.rawValue).contains("%"),
+                   "Status cannot interpolate input, window titles or host text")
         }
+        var progress = DesktopProgress()
+        func shows(_ status: AgentDesktopStatusText, decision: Bool = false) -> Bool {
+            progress.visible(awaitingDecision: decision) == status
+        }
+        expect(shows(.starting) && !AgentDesktopStatusText.starting.active, "No activity before startup")
+        progress.update(.watchOnly)
+        expect(shows(.waiting) && !AgentDesktopStatusText.waiting.active, "An idle connection is not work")
+        for work in [AgentDesktopStatusText.reading, .moving, .operating, .watching, .delay] {
+            progress.work(work)
+            progress.update(.watchOnly)
+            expect(shows(work) && work.active, "A periodic desktop health check cannot erase the current operation")
+            expect(shows(.decision, decision: true) && !AgentDesktopStatusText.decision.active,
+                   "A pending human decision takes precedence over the caller")
+            progress.work(nil)
+            expect(shows(.waiting), "End, timeout or cancellation must return to neutral, never task success")
+        }
+        for pause in [AgentDesktopStatusText.locked, .confirmation] {
+            progress.work(.watching)
+            progress.update(pause)
+            progress.work(.operating)
+            expect(shows(pause) && !pause.active, "A late step cannot revive work during a pause")
+            progress.update(.watchOnly)
+            expect(shows(.waiting), "Unpausing must not resume a stale wait")
+        }
+        progress.work(.delay)
+        progress.update(.stopping)
+        progress.work(.reading)
+        progress.update(.watchOnly)
+        expect(shows(.stopping, decision: true) && !AgentDesktopStatusText.stopping.active,
+               "Stop or EOF wins over late work, consent and monitor callbacks")
         let move = "Move ‘%@’ from %@ to the agent desktop? It will return when this desktop closes. The app stays open."
         let allow = "Allow this window for the agent? ‘%@’ from %@ is already on the agent display. OpenCU will not move or restore it."
         expect(zh.format(move, "草稿 100% %@", "测试应用") == "把「草稿 100% %@」（测试应用）挪到 agent 桌面？结束时会挪回原处，应用会继续开着。", "Consent preserves names, percent signs and promised return")

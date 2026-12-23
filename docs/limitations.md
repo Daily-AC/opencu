@@ -173,6 +173,9 @@ the evidence files linked below.
   `STOPPED_BY_PERSON` latch remain intact. Only the local virtual-display preview
   marks delivered actions. Its pointer interpolates between known locations, with
   no target or input text. A posted event does not prove the app acted on it.
+  The blue border and status describe local operations and waits. No model
+  thinking or task completion event is available. In gaps between native calls
+  the status can be idle even when the host is still working.
 - While connected, OpenCU turns on `AXEnhancedUserInterface` in Chrome-family
   browsers so their pages are readable. This slows window moves by window
   managers; OpenCU turns it off again on disconnect.

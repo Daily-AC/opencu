@@ -111,7 +111,12 @@ final class Engine {
         if method == "agent_desktop_cancel" || method == "cancel_request" {
             if let id = args["requestID"] as? String {
                 requestQueue.cancel(id)
-                if id == activeRequestID { activeTask?.cancel(); desktopOwner?.cancelConsent() }
+                if id == activeRequestID {
+                    activeTask?.cancel()
+                    desktopOwner?.cancelConsent()
+                    desktopOwner?.clearActivity()
+                    desktopOwner?.work(nil)
+                }
             }
             return ["ok": true]
         }
@@ -132,7 +137,7 @@ final class Engine {
         presence.disconnect()
         if activeSensitive || ownsDesktop { activeTask?.cancel() }
         desktopOwner?.cancelConsent()
-        desktopOwner?.clearActivity()
+        desktopOwner?.endSupervision()
         focusGuard.cancel()
         input.cancelOpaqueFocusWatch()
     }
@@ -168,14 +173,19 @@ final class Engine {
         activeSensitive = ownsDesktop || method == "agent_desktop_start" || PresenceState.requiresPermissionToContinue(method, screenshot: screenshot)
         let task = Task { try await self.perform(method, args) }
         activeTask = task
-        defer { activeTask = nil; activeSensitive = false }
+        var coalesce = false
+        defer {
+            activeTask = nil; activeSensitive = false
+            desktopOwner?.finishWork(coalesce: coalesce)
+        }
         do {
             let value = try await task.value
             try requireAllowed(method, screenshot: screenshot)
+            coalesce = !task.isCancelled && method != "wait_for_change" && method != "run_actions"
             return value
         } catch {
             // A rejected target or stale observation can fail before input.perform.
-            if PresenceState.inputMethods.contains(method) { desktopOwner?.clearActivity() }
+            if appCall { desktopOwner?.clearActivity() }
             try requireAllowed(method, screenshot: screenshot)
             if error is CancellationError, let pause = activeInterruption { throw pause }
             let failure = error as? OpenCUError ?? OpenCUError("ENGINE_ERROR", error.localizedDescription)
@@ -231,6 +241,7 @@ final class Engine {
             if let current = snapshot {
                 snapshot = current.withoutScreenshot()
             }
+            desktopOwner?.work(.delay)
             try await Task.sleep(nanoseconds: ms * 1_000_000)
             return ["ok": true]
         }
@@ -294,6 +305,7 @@ final class Engine {
             } : nil
             defer { observer.requireWindowAllowed = nil }
             let observedGeneration = ownsDesktop ? desktop.state.generation : nil
+            if admitted { desktopOwner?.work(.reading) }
             let state = try await observer.observe(
                 app,
                 includeScreenshot: admitted && (args["includeScreenshot"] as? Bool ?? false),
@@ -359,6 +371,7 @@ final class Engine {
             focusGuard.protect(target: app.pid)
         }
         do {
+            desktopOwner?.work(.operating)
             let effect = try await input.perform(method: method, args: args, snapshot: current)
             if effect.requiresObservation { desktopOwner?.clearActivity() }
             observer.record(effect, pid: app.pid)
@@ -412,6 +425,7 @@ final class Engine {
         } : nil
         defer { observer.requireWindowAllowed = nil }
         let observedGeneration = ownsDesktop ? desktop.state.generation : nil
+        if admitted { desktopOwner?.work(.reading) }
         let state = try await observer.observe(
             app,
             includeScreenshot: admitted && includeScreenshot,
@@ -443,7 +457,10 @@ final class Engine {
         let spec = try WaitSpec.parse(args)
         _ = try CaptureOptions.parse(args)
         try requireAllowed("wait_for_change", screenshot: spec.needsLuma || spec.includeScreenshot)
-        if ownsDesktop { try desktop.requireContinuation() }
+        // A standalone wait has no preceding input step to establish the
+        // generation. Use the same exact-window admission as an inline wait.
+        if ownsDesktop { try desktop.requireInput(app, snapshot: snapshot) }
+        defer { if ownsDesktop { desktop.endInput() } }
 
         guard let current = snapshot,
               current.app.pid == app.pid,
@@ -463,6 +480,7 @@ final class Engine {
         defer { eventSource.stop() }
 
         let waitResult: WaitResult
+        desktopOwner?.work(.watching)
         do {
             waitResult = try await ChangeWatcherRunner.run(
                 spec: spec,
@@ -519,9 +537,11 @@ final class Engine {
     ) async throws -> Any {
         let steps = try BatchStep.parseSteps(args["actions"])
         _ = try CaptureOptions.parse(args)
-        let needsSnapshot = steps.contains { $0.method != "wait" || $0.until != nil }
-        if ownsDesktop && needsSnapshot { try desktop.requireInput(app, snapshot: snapshot) }
-        defer { if ownsDesktop && needsSnapshot { desktop.endInput() } }
+        // Even a wait-only desktop batch needs an admitted generation for
+        // checkSafety. A normal worker still allows a delay without a snapshot.
+        let needsSnapshot = ownsDesktop || steps.contains { $0.method != "wait" || $0.until != nil }
+        if ownsDesktop { try desktop.requireInput(app, snapshot: snapshot) }
+        defer { if ownsDesktop { desktop.endInput() } }
 
         var activeSnapshot: WindowSnapshot?
         if needsSnapshot {
@@ -582,6 +602,7 @@ final class Engine {
                         self.snapshot = noShot
                     }
                     let ms = try waitMilliseconds(step.params)
+                    self.desktopOwner?.work(.delay)
                     try await Task.sleep(nanoseconds: ms * 1_000_000)
                     return .ok
                 }
@@ -617,6 +638,7 @@ final class Engine {
                 }
                 let eventSource = AXChangeEventSource(pid: app.pid, window: targetWindow)
                 defer { eventSource.stop() }
+                self.desktopOwner?.work(.watching)
                 let waitResult = try await ChangeWatcherRunner.run(
                     spec: untilSpec,
                     checkSafety: { [weak self] in

@@ -46,7 +46,7 @@
 "Show agent desktop" = "Show agent desktop";
 "Keep on top" = "Keep on top";
 "Clean view" = "Clean view";
-"Waiting for the agent" = "Waiting for the agent";
+"Waiting for the next step" = "Waiting for the next step";
 "Watch only" = "Watch only";
 "Paused while this Mac is locked" = "Paused while this Mac is locked";
 "Input paused for a macOS confirmation" = "Input paused for a macOS confirmation";
@@ -59,3 +59,10 @@
 "Typing" = "Typing";
 "Key press" = "Key press";
 "Paste" = "Paste";
+"Your confirmation is needed" = "Your confirmation is needed";
+"Reading the window" = "Reading the window";
+"Agent is operating" = "Agent is operating";
+"Moving the window" = "Moving the window";
+"Waiting for a change" = "Waiting for a change";
+"Waiting on a timer" = "Waiting on a timer";
+"Stopping…" = "Stopping…";

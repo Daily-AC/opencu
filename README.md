@@ -41,10 +41,11 @@ window. Your cursor stays where it is and the app in front keeps the keyboard.
 
 **It can have a screen of its own.** Start the agent desktop and the agent works on
 a virtual display (macOS) or in a separate session (Windows), which you watch in an
-ordinary window. The [Mac preview](docs/macos.md) shows pointer motion and brief
-action labels. By default OpenCU asks before moving a window. In the preview or
-`opencu setup`, you can allow future moves across apps, agents and sessions on
-this Mac and switch back to asking at any time.
+ordinary window. The [Mac preview](docs/macos.md) shows where input lands,
+when OpenCU is reading or waiting for a change, and when it needs your decision.
+By default OpenCU asks before moving a window. In the preview or `opencu setup`,
+you can allow future moves across apps, agents and sessions on this Mac and
+switch back to asking at any time.
 
 **You stay in charge.** You can always stop it: the Stop button on macOS, a physical
 Escape on Windows and Linux, three presses of volume-down on Android. On Windows,
