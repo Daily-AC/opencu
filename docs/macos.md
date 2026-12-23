@@ -141,6 +141,12 @@ content stay open. A tool-requested stop alone permits a later explicit start.
 Agents should stop the desktop when their task no longer needs it; a macOS desktop
 with no tool calls for 5 minutes stops itself the same way.
 
+Hosts using Swift MCP should drain stdout while sending requests and close
+stdin when leaving. If the host closes stdin while a full output pipe has
+stalled, OpenCU can abandon the unfinished reply to cancel the wait and
+restore the desktop. Treat a missing reply as an unknown outcome. Never
+repeat an input just because its reply was lost.
+
 Stop does not undo delivered input and applies to its connection. Agents must
 never reconnect around it without permission. It is a person-facing brake, not a
 barrier against another local client or automation running as the same user.

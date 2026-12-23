@@ -1661,6 +1661,7 @@ final class ActiveCancellations: @unchecked Sendable {
 final class ShutdownOnce: @unchecked Sendable {
     private let lock = NSLock()
     private var started = false
+    var isShuttingDown: Bool { lock.withLock { started } }
 
     func begin() -> Bool {
         lock.withLock {
@@ -1740,7 +1741,6 @@ enum MCPServer {
             idleSeconds: options.idleSeconds,
             requestTimeoutSeconds: options.requestTimeoutSeconds
         )
-        let writer = MCPProtocol.StdioWriter(fd: STDOUT_FILENO)
         let activeCancels = ActiveCancellations()
         let group = DispatchGroup()
 
@@ -1755,6 +1755,8 @@ enum MCPServer {
                 stopSemaphore.signal()
             }
         }
+
+        let writer = MCPProtocol.StdioWriter(onDisconnect: triggerShutdown)
 
         // Handle SIGINT / SIGTERM cleanly without POSIX handler reentrancy issues.
         var signalSources: [DispatchSourceSignal] = []
@@ -1771,7 +1773,7 @@ enum MCPServer {
         }
 
         let reader = MCPProtocol.BoundedLineReader(fd: STDIN_FILENO, maxBytes: MCPProtocol.maxFrameBytes)
-        loop: while true {
+        loop: while !shutdownFlag.isShuttingDown {
             switch reader.nextFrame() {
             case .eof:
                 break loop

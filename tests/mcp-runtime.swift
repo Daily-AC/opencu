@@ -83,6 +83,9 @@ private func makeJPEG(width: UInt16, height: UInt16, marker: UInt8 = 0xC0, trunc
 @main
 struct MCPRuntimeTests {
     static func main() {
+        if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--test-fake-backend" {
+            exit(MCPServer.run(arguments: Array(CommandLine.arguments.dropFirst())))
+        }
         Task {
             await runAll()
             exit(0)

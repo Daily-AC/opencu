@@ -923,8 +923,35 @@ enum MCPProtocol {
         private let lock = NSLock()
         private var closed = false
 
-        init(fd: Int32 = STDOUT_FILENO) {
+        private let input: Int32
+        private let onDisconnect: () -> Void
+
+        init(fd: Int32 = STDOUT_FILENO, input: Int32 = STDIN_FILENO, onDisconnect: @escaping () -> Void = {}) {
             self.fd = fd
+            self.input = input
+            self.onDisconnect = onDisconnect
+        }
+
+        // The input loop itself sends catalog and ping replies. If its write
+        // blocks, it cannot read EOF and cancel a concurrent desktop wait.
+        // Give a draining client priority, including after a half-close. Check
+        // for hangup only when output makes no progress. Never consume input.
+        private func canResumeWrite() -> Bool {
+            var output = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+            var source = pollfd(fd: input, events: Int16(POLLIN), revents: 0)
+            while true {
+                let ready = Darwin.poll(&output, 1, 250)
+                if ready > 0 { return output.revents & Int16(POLLOUT) != 0 }
+                if ready < 0 {
+                    if errno == EINTR { continue }
+                    return false
+                }
+                if Darwin.poll(&source, 1, 0) < 0 {
+                    if errno == EINTR { continue }
+                    return false
+                }
+                if source.revents & Int16(POLLHUP | POLLERR | POLLNVAL) != 0 { return false }
+            }
         }
 
         @discardableResult
@@ -952,6 +979,12 @@ enum MCPProtocol {
             lock.lock()
             defer { lock.unlock() }
             guard !closed else { return false }
+            guard let flags = try? WorkerTransport.nonblocking(fd) else {
+                closed = true
+                onDisconnect()
+                return false
+            }
+            defer { _ = fcntl(fd, F_SETFL, flags) }
             return data.withUnsafeBytes { raw in
                 guard let base = raw.baseAddress else { return true }
                 var written = 0
@@ -959,7 +992,9 @@ enum MCPProtocol {
                     let n = Darwin.write(fd, base.advanced(by: written), raw.count - written)
                     if n > 0 { written += n; continue }
                     if n < 0 && errno == EINTR { continue }
+                    if n < 0 && errno == EAGAIN && canResumeWrite() { continue }
                     closed = true
+                    onDisconnect()
                     return false
                 }
                 return true

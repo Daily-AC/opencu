@@ -106,6 +106,9 @@ def main() -> int:
         ], cwd=root, check=True)
         subprocess.run([str(mcp_runtime)], cwd=root, check=True, timeout=30)
 
+        subprocess.run([sys.executable, str(root / "tests/mcp-disconnect.py"), str(mcp_runtime)],
+                       cwd=root, check=True, timeout=30)
+
         executable = Path(directory) / "native-logic-tests"
         compilation = subprocess.run([
             "xcrun", "swiftc", "-parse-as-library", "-module-name", "OpenCULogicTests",
