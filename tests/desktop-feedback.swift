@@ -141,7 +141,7 @@ struct DesktopFeedbackChecks {
                                        now: Double(i + 2), reduceMotion: false)
             let rect = badge(drag, Double(i + 2))
             precondition((rect.maxX < CGFloat(x + 40)) == (i < 5), "Do not alternate sides at an edge")
-            precondition(rect.maxY == image.minY + 125, "A drag label stays between the heading and scale")
+            precondition(rect.midY == image.minY + 125, "Center the drag label between the heading and scale")
         }
         // Move both ways through the top constraint. There must be no vertical
         // flip, even with the clean-view title bar covering part of the image.
@@ -151,7 +151,7 @@ struct DesktopFeedbackChecks {
                                        previous: nil, now: t, reduceMotion: false)
             let rect = badge(drag, t)
             let tip = DesktopFeedback.point(drag.target!, in: image)
-            precondition(rect.minY == max(36, tip.y - size.height))
+            precondition(rect.minY == max(36, tip.y - size.height / 2))
             let clearance = max(rect.minX - tip.x, tip.x - rect.maxX)
             precondition(abs(clearance - hypot(11, 13)) < 0.001, "Preserve lateral clearance even when clamped")
         }
