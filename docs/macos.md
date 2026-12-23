@@ -197,8 +197,12 @@ running workers. It leaves already admitted windows in place. Both modes return
 eligible moved windows on stop. Neither changes system permissions, background
 input eligibility, host approvals or a previous refusal.
 
-The preview briefly marks input sent by OpenCU. Its pointer travels between known
-positions and follows actual drag events. A ring marks the click location. AX
+The preview briefly marks input sent by OpenCU. Its pointer moves on mouse-down,
+contracts while pressed and follows actual drag samples. After release a short
+ring marks the actual target, even if the pointer is still moving. At the edges
+the pointer faces inward. A single action label in the upper right leaves room
+for targets in that corner. A new action interrupts the previous animation.
+Reduce Motion disables travel, scaling and ring expansion. AX
 actions without a pointer and keyboard actions show only a category, never a
 text value, key name or clipboard content. These marks stay in the preview, even
 in clean view. They do not move your cursor or appear in agent screenshots. Check

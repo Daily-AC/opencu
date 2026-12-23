@@ -522,6 +522,9 @@ final class InputController {
                 down.setIntegerValueField(.mouseEventClickState, value: Int64(number))
                 up.setIntegerValueField(.mouseEventClickState, value: Int64(number))
                 down.postToPid(snapshot.app.pid)
+                // The preview may show contact immediately, but only the completed
+                // operation below marks a click. Cancellation still releases up.
+                self.onActivity?(.press, location)
                 do {
                     defer {
                         up.timestamp = DispatchTime.now().uptimeNanoseconds

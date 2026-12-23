@@ -281,6 +281,7 @@ final class AgentDesktopWindow: NSObject, NSWindowDelegate {
         // On hover the clean view's controls get a backing, so they do not blend into
         // the agent display's menu bar drawn underneath.
         shade.isHidden = !cleanActive || hidden || window.styleMask.contains(.fullScreen)
+        activity.titleBarInset = shade.isHidden ? 0 : window.frame.height - window.contentLayoutRect.height
     }
     @objc private func approve() { answer(true) }
     @objc private func reject() { answer(false) }

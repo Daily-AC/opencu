@@ -48,8 +48,8 @@ struct PresenceLocalizationChecks {
             expect(zh.text(key) == translation, "Owner-readable label: \(key)")
         }
         for action in DesktopAction.allCases {
-            expect(english[action.rawValue] != nil && chinese[action.rawValue] != nil, "Every preview action has both translations")
-            expect(!zh.text(action.rawValue).contains("%") && !en.text(action.rawValue).contains("%"), "Preview labels take no private arguments")
+            expect(english[action.label] != nil && chinese[action.label] != nil, "Every preview action has both translations")
+            expect(!zh.text(action.label).contains("%") && !en.text(action.label).contains("%"), "Preview labels take no private arguments")
         }
         for status in AgentDesktopStatusText.allCases {
             expect(english[status.rawValue] != nil && chinese[status.rawValue] != nil, "Every host status/pause has both translations")
