@@ -889,7 +889,7 @@ final class Engine {
 }
 
 func permissions() -> [String: Any] {
-    ["engine": "opencu", "version": "0.9.4", "platform": "macos",
+    ["engine": "opencu", "version": "0.9.5", "platform": "macos",
      "accessibility": AXIsProcessTrusted(), "screenRecording": CGPreflightScreenCaptureAccess(), "screenLocked": desktopLocked(),
      "ownPermissions": EngineResponsibility.verified, "captureContext": EngineResponsibility.json,
      "workerPID": getpid(), "responsiblePID": EngineResponsibility.responsiblePID().map { $0 as Any } ?? NSNull(),
@@ -925,7 +925,7 @@ struct OpenCUMain {
             }
             return
         }
-        if CommandLine.arguments.contains("--version") { print("opencu-engine 0.9.4"); return }
+        if CommandLine.arguments.contains("--version") { print("opencu-engine 0.9.5"); return }
         let arguments = Array(CommandLine.arguments.dropFirst())
         if arguments.first == "mcp" { exit(MCPServer.run(arguments: Array(arguments.dropFirst()))) }
         if arguments == ["serve"] { exit(WorkerLauncher.relay(mode: "serve")) }

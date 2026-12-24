@@ -86,7 +86,7 @@ export default function opencu(pi: ExtensionAPI) {
     ready ??= (async () => {
       const transport = new StdioClientTransport({ ...serverCommand(), stderr: 'pipe' });
       transport.stderr?.resume(); // Drain diagnostics without writing to pi's protocol/UI.
-      client = new Client({ name: 'opencu-pi', version: '0.9.4' });
+      client = new Client({ name: 'opencu-pi', version: '0.9.5' });
       client.onclose = () => {
         preview = undefined;
         resetMessage();
