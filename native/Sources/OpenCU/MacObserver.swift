@@ -9,6 +9,8 @@ final class MacObserver {
     var willObserveWindow: ((WindowSnapshot) -> Void)?
     var requireWindowAllowed: ((WindowSnapshot) throws -> Void)?
     var requireCaptureAllowed: (() throws -> Void)?
+    /// Supplies the latest 1x virtual-display hot frame when an owned virtual display stream is running.
+    var hotFrameProvider: (() -> HotFrame?)?
     private let workspace = NSWorkspace.shared
     private let maximumElements = 800
     private let maximumInspected = 8_000
@@ -20,6 +22,16 @@ final class MacObserver {
     private var webAccessibilityRequested: Set<pid_t> = []
     private var enhancedInterface: [pid_t: NSRunningApplication] = [:]
     private var chromiumBundles: [URL: Bool] = [:]
+    private var lastInputCompletedAt: TimeInterval = 0
+    private var lastLumaCache: (sequence: UInt64, windowID: CGWindowID, bounds: CGRect, roi: RegionROI, frame: LumaFrame)?
+    private var ocrHistoryBySignature: [String: [OCRLine]] = [:]
+    private var ocrHistoryOrder: [String] = []
+    private var lastOCRFrameCache: (sequence: UInt64, windowID: CGWindowID, bounds: CGRect, region: ScreenshotRegion?, result: OCRResult)?
+
+    func noteInputCompleted() {
+        lastInputCompletedAt = ProcessInfo.processInfo.systemUptime
+        lastOCRFrameCache = nil
+    }
 
     /// Chromium and Electron expose web content only to assistive clients.
     /// Electron accepts AXManualAccessibility, which has no side effects.
@@ -188,8 +200,10 @@ final class MacObserver {
     }
 
     func observe(_ app: TargetApp, includeScreenshot: Bool, captureOptions: CaptureOptions = CaptureOptions(),
+                 ocrOptions: OCROptions = OCROptions(),
                  reduced: Bool = false, scope: ScopeSelection<MacScopeRoot>.Selection? = nil,
-                 agentDesktopAdmitted: Bool = false, opaqueFocusLatched: Bool = false) async throws -> Observation {
+                 agentDesktopAdmitted: Bool = false, opaqueFocusLatched: Bool = false,
+                 opaqueFocusLatchRecord: OpaqueFocusStealRecord? = nil) async throws -> Observation {
         try requireAccessibility()
         guard !app.application.isTerminated else { throw OpenCUError("APP_NOT_RUNNING", "\(app.name) is no longer running. Resolve the application again.") }
         let application = AXUIElementCreateApplication(app.pid)
@@ -245,22 +259,57 @@ final class MacObserver {
             lines.append("Web content unavailable: Chromium does not render pages in a fully covered window, so only browser controls are exposed. Use activate_app or keep the window visible, then read the state again.")
         }
 
+        if let presentation, WindowSharingPolicy.isCaptureProtected(presentation.sharingState) {
+            lines.append("Capture protection detected (SCREEN_CAPTURE_PROTECTED): this window sets NSWindowSharingNone (kCGWindowSharingState=0). Screenshots and OCR are blocked by the target app itself (not a missing OpenCU Screen Recording grant).")
+        }
         var screenshot: [String: Any]?
+        var ocrPayload: [String: Any]?
         var width: Int?
         var height: Int?
         var screenshotBounds: CGRect?
-        if includeScreenshot {
+        if includeScreenshot || ocrOptions.requested {
             do {
-                let captured = try await capture(app: app, window: window, windowID: windowID, bounds: bounds, options: captureOptions)
-                screenshot = captured.image
+                let captured = try await captureCGImage(
+                    app: app,
+                    window: window,
+                    windowID: windowID,
+                    bounds: bounds,
+                    captureOptions: captureOptions,
+                    waitForFreshHotFrame: true
+                )
                 windowID = captured.windowID
-                width = captured.width
-                height = captured.height
-                screenshotBounds = captured.screenshotBounds
-                if let region = captured.localRegionPoints {
-                    lines.append("Screenshot: \(captured.width) x \(captured.height) pixels (region x=\(Int(region.minX.rounded())), y=\(Int(region.minY.rounded())), width=\(Int(region.width.rounded())), height=\(Int(region.height.rounded())) points). Coordinates start at the top-left of this cropped image; window shadows are excluded.")
-                } else {
-                    lines.append("Screenshot: \(captured.width) x \(captured.height) pixels. Coordinates start at the top-left of this window image; window shadows are excluded.")
+                if includeScreenshot {
+                    let plan = captured.plan!
+                    let finalImage = try ScreenshotEncoder.cropIfNeeded(captured.image, plan: plan)
+                    let encoded = try ScreenshotEncoder.encode(finalImage, lossless: plan.lossless)
+                    screenshot = ["data": encoded.data.base64EncodedString(), "mimeType": encoded.mimeType, "width": encoded.width, "height": encoded.height]
+                    width = encoded.width
+                    height = encoded.height
+                    screenshotBounds = plan.screenshotBounds
+                    if let region = plan.localRegionPoints {
+                        lines.append("Screenshot: \(encoded.width) x \(encoded.height) pixels (region x=\(Int(region.minX.rounded())), y=\(Int(region.minY.rounded())), width=\(Int(region.width.rounded())), height=\(Int(region.height.rounded())) points). Coordinates start at the top-left of this cropped image; window shadows are excluded.")
+                    } else {
+                        lines.append("Screenshot: \(encoded.width) x \(encoded.height) pixels. Coordinates start at the top-left of this window image; window shadows are excluded.")
+                    }
+                }
+                if ocrOptions.requested {
+                    let ocrResult = try await recognizeCapturedWindow(
+                        image: captured.image,
+                        windowID: captured.windowID,
+                        bounds: bounds,
+                        region: captureOptions.region,
+                        source: captured.source,
+                        hotFrameSequence: captured.hotFrameSequence
+                    )
+                    let previousLines = ocrOptions.sinceSignature.flatMap { ocrHistoryBySignature[$0] }
+                    let formatted = VisionOCR.formatPayload(
+                        result: ocrResult,
+                        sinceSignature: ocrOptions.sinceSignature,
+                        previousLines: previousLines
+                    )
+                    var payload = formatted.json
+                    payload["summaryText"] = formatted.summaryText
+                    ocrPayload = payload
                 }
             } catch let error as OpenCUError where Self.lastingCaptureFailures.contains(error.code) {
                 // The text state remains valid; coordinate input stays unavailable without an image.
@@ -283,15 +332,20 @@ final class MacObserver {
                                       activeDialogs: allDialogs)
         if !app.isFrontmost, snapshot.isOpaque {
             if opaqueFocusLatched {
-                lines.append("Background pointer and keyboard input is disabled for this custom-drawn window for the rest of this session (OPAQUE_FOCUS_STOLE) because the application previously stole foreground focus. Exposed AX actions remain available.")
+                if let record = opaqueFocusLatchRecord {
+                    lines.append("Background pointer and keyboard input is disabled for this custom-drawn window for the rest of this session (OPAQUE_FOCUS_STOLE, triggered by \(record.triggeringAction)). \(record.guidance) Exposed AX actions remain available.")
+                } else {
+                    lines.append("Background pointer and keyboard input is disabled for this custom-drawn window for the rest of this session (OPAQUE_FOCUS_STOLE) because the application previously stole foreground focus. Exposed AX actions remain available.")
+                }
             } else if agentDesktopAdmitted {
-                lines.append("This custom-drawn window exposes only title-bar decorations and is admitted on the agent desktop. Background coordinate pointer, scroll, keyboard and paste input are enabled with enforced BackgroundFocus and active focus-steal protection (OPAQUE_FOCUS_STOLE latches the session if the app steals foreground). Use fresh screenshots to verify where input lands; exposed AX actions remain available.")
+                lines.append("This custom-drawn window exposes only title-bar decorations and is admitted on the agent desktop. Background coordinate pointer, scroll, keyboard and paste input are enabled with enforced BackgroundFocus and active focus-steal protection (OPAQUE_FOCUS_STOLE latches the session if the app steals foreground). Use fresh screenshots or includeOCR to verify where input lands; exposed AX actions remain available.")
             } else {
                 lines.append("Background pointer and keyboard input is unsupported for this custom-drawn window (BACKGROUND_INPUT_UNSUPPORTED). Only title-bar decorations are accessible, so the engine cannot verify where input lands. Use activate_app explicitly, then read the state before input. Exposed AX actions remain available.")
             }
         }
         return Observation(text: lines.joined(separator: "\n"), screenshot: screenshot, snapshot: snapshot,
-                           scopeRoot: scope.map { "\(scopePath == nil ? "gone" : "live"):\($0.identity)" })
+                           scopeRoot: scope.map { "\(scopePath == nil ? "gone" : "live"):\($0.identity)" },
+                           ocr: ocrPayload)
     }
 
     /// Validate the retained object and its live attachment. Keep the full path
@@ -689,25 +743,98 @@ final class MacObserver {
                 captured.windowID, encoded.width, encoded.height, plan.screenshotBounds, plan.localRegionPoints)
     }
 
+    private func isWindowOccludedInWindowServer(windowID: CGWindowID, bounds: CGRect) -> Bool {
+        guard let records = CGWindowListCopyWindowInfo(.optionOnScreenAboveWindow, windowID) as? [[String: Any]] else {
+            return true
+        }
+        let above: [HotFrameGeometry.AboveWindowRecord] = records.compactMap { record in
+            guard let id = (record[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
+                  let layer = (record[kCGWindowLayer as String] as? NSNumber)?.intValue,
+                  let dict = record[kCGWindowBounds as String] as? NSDictionary,
+                  let frame = CGRect(dictionaryRepresentation: dict as CFDictionary) else { return nil }
+            let alpha = (record[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
+            return HotFrameGeometry.AboveWindowRecord(id: id, layer: layer, alpha: alpha, frame: frame)
+        }
+        return HotFrameGeometry.isWindowOccluded(windowID: windowID, windowBounds: bounds, aboveWindows: above)
+    }
+
+    private func captureFromHotFrameIfEligible(
+        window: AXUIElement,
+        windowID: CGWindowID,
+        bounds: CGRect,
+        captureOptions: CaptureOptions?,
+        downscaleTarget: CGSize?,
+        waitForFreshHotFrame: Bool
+    ) async throws -> (image: CGImage, windowID: CGWindowID, width: Int, height: Int, plan: ScreenshotGeometry.CapturePlan?, source: String, hotFrameSequence: UInt64)? {
+        if captureOptions?.lossless == true { return nil }
+        guard var hotFrame = hotFrameProvider?() else { return nil }
+        if waitForFreshHotFrame && lastInputCompletedAt > 0 && hotFrame.capturedAt < lastInputCompletedAt {
+            let sinceInput = ProcessInfo.processInfo.systemUptime - lastInputCompletedAt
+            if sinceInput < 0.08 {
+                let startSeq = hotFrame.sequence
+                let deadline = lastInputCompletedAt + 0.075
+                while ProcessInfo.processInfo.systemUptime < deadline {
+                    try Task.checkCancellation()
+                    try await Task.sleep(nanoseconds: 10_000_000)
+                    guard let next = hotFrameProvider?() else { return nil }
+                    hotFrame = next
+                    if next.sequence != startSeq || next.capturedAt >= lastInputCompletedAt { break }
+                }
+            }
+        }
+        guard !isWindowOccludedInWindowServer(windowID: windowID, bounds: bounds),
+              let cropped = HotFrameGeometry.cropWindow(from: hotFrame, windowBounds: bounds),
+              let currentBounds = axRect(window), sameBounds(currentBounds, bounds) else {
+            return nil
+        }
+        if downscaleTarget != nil {
+            return (cropped.image, windowID, cropped.image.width, cropped.image.height, nil, "hot_frame", hotFrame.sequence)
+        }
+        let plan = try ScreenshotGeometry.plan(bounds: bounds, scale: hotFrame.scaleX, options: captureOptions ?? CaptureOptions())
+        let image: CGImage
+        if cropped.image.width == plan.captureWidth && cropped.image.height == plan.captureHeight {
+            image = cropped.image
+        } else if let resized = HotFrameGeometry.resize(cropped.image, width: plan.captureWidth, height: plan.captureHeight, quality: .medium) {
+            image = resized
+        } else {
+            return nil
+        }
+        return (image, windowID, image.width, image.height, plan, "hot_frame", hotFrame.sequence)
+    }
+
     private func captureCGImage(
         app: TargetApp,
         window: AXUIElement,
         windowID: CGWindowID?,
         bounds: CGRect,
         captureOptions: CaptureOptions? = nil,
-        downscaleTarget: CGSize? = nil
-    ) async throws -> (image: CGImage, windowID: CGWindowID, width: Int, height: Int, plan: ScreenshotGeometry.CapturePlan?) {
+        downscaleTarget: CGSize? = nil,
+        waitForFreshHotFrame: Bool = false
+    ) async throws -> (image: CGImage, windowID: CGWindowID, width: Int, height: Int, plan: ScreenshotGeometry.CapturePlan?, source: String, hotFrameSequence: UInt64?) {
         try requireCaptureAllowed?()
         try Task.checkCancellation()
         try EngineResponsibility.requireCapture()
         guard let windowID else {
             throw OpenCUError("WINDOW_ID_UNAVAILABLE", "The selected Accessibility window could not be linked to a WindowServer window. This macOS version may not support the required window identity lookup. Text-only observation remains available.")
         }
+        let sharingState = windowPresentation(windowID)?.sharingState
+        try WindowSharingPolicy.requireCapturable(sharingState: sharingState, appName: app.name)
+        if let fast = try await captureFromHotFrameIfEligible(
+            window: window,
+            windowID: windowID,
+            bounds: bounds,
+            captureOptions: captureOptions,
+            downscaleTarget: downscaleTarget,
+            waitForFreshHotFrame: waitForFreshHotFrame
+        ) {
+            return (fast.image, fast.windowID, fast.width, fast.height, fast.plan, fast.source, fast.hotFrameSequence)
+        }
         let content: SCShareableContent
         do { content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false) }
         catch { throw OpenCUError("SCREENSHOT_UNAVAILABLE", "Could not enumerate capture windows: \(error.localizedDescription)") }
         let matches = content.windows.filter { $0.owningApplication?.processID == app.pid && $0.windowID == windowID }
         guard matches.count == 1 else {
+            try WindowSharingPolicy.requireCapturable(sharingState: windowPresentation(windowID)?.sharingState, appName: app.name)
             let message = matches.isEmpty ? "The selected Accessibility window's exact window ID is not available for capture."
                 : "Several capture entries share the selected Accessibility window's exact ID."
             throw OpenCUError("SCREENSHOT_WINDOW_UNAVAILABLE", message + " A hidden window or a Stage Manager thumbnail cannot be captured; use activate_app to show it. No other window was captured.")
@@ -746,14 +873,139 @@ final class MacObserver {
         let image: CGImage
         try EngineResponsibility.requireCapture() // Recheck after asynchronous enumeration.
         do { image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration) }
-        catch { throw OpenCUError("SCREENSHOT_FAILED", "Could not capture the selected window: \(error.localizedDescription)") }
+        catch {
+            try WindowSharingPolicy.requireCapturable(sharingState: windowPresentation(windowID)?.sharingState, appName: app.name)
+            throw OpenCUError("SCREENSHOT_FAILED", "Could not capture the selected window: \(error.localizedDescription)")
+        }
         try requireCaptureAllowed?()
         try Task.checkCancellation()
         guard image.width == configuration.width, image.height == configuration.height,
               let currentBounds = axRect(window), sameBounds(currentBounds, bounds) else {
             throw OpenCUError("SCREENSHOT_GEOMETRY_MISMATCH", "The window geometry changed during capture. Read its state again before using coordinates.")
         }
-        return (image, selected.windowID, image.width, image.height, resolvedPlan)
+        return (image, selected.windowID, image.width, image.height, resolvedPlan, "screenshot", nil)
+    }
+
+    private func recordOCRHistory(_ result: OCRResult) {
+        if ocrHistoryBySignature[result.signature] == nil {
+            ocrHistoryOrder.append(result.signature)
+            if ocrHistoryOrder.count > 16 {
+                let evicted = ocrHistoryOrder.removeFirst()
+                ocrHistoryBySignature.removeValue(forKey: evicted)
+            }
+        }
+        ocrHistoryBySignature[result.signature] = result.lines
+    }
+
+    private func recognizeCapturedWindow(
+        image: CGImage,
+        windowID: CGWindowID,
+        bounds: CGRect,
+        region: ScreenshotRegion?,
+        source: String,
+        hotFrameSequence: UInt64?,
+        locateSubstring: String? = nil
+    ) async throws -> OCRResult {
+        if locateSubstring == nil, let seq = hotFrameSequence,
+           let cached = lastOCRFrameCache,
+           cached.sequence == seq,
+           cached.windowID == windowID,
+           sameBounds(cached.bounds, bounds),
+           cached.region == region {
+            return cached.result
+        }
+        let result = try await VisionOCR.recognize(
+            image: image,
+            windowSize: bounds.size,
+            region: region,
+            source: source,
+            locateSubstring: locateSubstring
+        )
+        if locateSubstring == nil {
+            recordOCRHistory(result)
+            if let seq = hotFrameSequence {
+                lastOCRFrameCache = (seq, windowID, bounds, region, result)
+            }
+        }
+        return result
+    }
+
+    /// Runs live Vision OCR against the currently observed window (using the 1x virtual-display
+    /// hot frame when available and unoccluded, falling back to `SCScreenshotManager`).
+    func recognizeWindowOCR(
+        snapshot: WindowSnapshot,
+        region: ScreenshotRegion? = nil,
+        locateSubstring: String? = nil,
+        waitForFreshHotFrame: Bool = true
+    ) async throws -> (result: OCRResult, liveBounds: CGRect) {
+        guard let window = snapshot.window else {
+            throw OpenCUError("NO_ACCESSIBLE_WINDOW", "OCR requires an open window.")
+        }
+        let liveBounds = axRect(window).flatMap { usableBounds($0) ? $0 : nil } ?? snapshot.bounds
+        let liveWindowID = inputWindowID(app: snapshot.app, window: window) ?? snapshot.windowID
+        let captured = try await captureCGImage(
+            app: snapshot.app,
+            window: window,
+            windowID: liveWindowID,
+            bounds: liveBounds,
+            captureOptions: CaptureOptions(lossless: false, region: nil),
+            waitForFreshHotFrame: waitForFreshHotFrame
+        )
+        let result = try await recognizeCapturedWindow(
+            image: captured.image,
+            windowID: captured.windowID,
+            bounds: liveBounds,
+            region: region,
+            source: captured.source,
+            hotFrameSequence: captured.hotFrameSequence,
+            locateSubstring: locateSubstring
+        )
+        return (result, liveBounds)
+    }
+
+    /// Captures a compact 160x120 luma frame for `FrameGate` visual checks, reusing the 1x hot
+    /// frame buffer (with zero-cost sequence caching while static) and falling back seamlessly
+    /// to per-window `SCScreenshotManager` when outside the virtual display or occluded.
+    func sampleLumaFrame(
+        snapshot: WindowSnapshot,
+        roi: RegionROI,
+        waitForFreshHotFrame: Bool = false
+    ) async throws -> LumaFrame? {
+        guard let window = snapshot.window else { return nil }
+        let liveBounds = axRect(window).flatMap { usableBounds($0) ? $0 : nil } ?? snapshot.bounds
+        let liveWindowID = inputWindowID(app: snapshot.app, window: window) ?? snapshot.windowID
+        let downscaleSize: CGSize?
+        switch roi {
+        case .pixels:
+            downscaleSize = nil
+        case .fullWindow, .normalized:
+            downscaleSize = CGSize(width: LumaFrame.defaultWidth, height: LumaFrame.defaultHeight)
+        }
+        do {
+            let captured = try await captureCGImage(
+                app: snapshot.app,
+                window: window,
+                windowID: liveWindowID,
+                bounds: liveBounds,
+                downscaleTarget: downscaleSize,
+                waitForFreshHotFrame: waitForFreshHotFrame
+            )
+            if let seq = captured.hotFrameSequence,
+               let cached = lastLumaCache,
+               cached.sequence == seq,
+               cached.windowID == captured.windowID,
+               sameBounds(cached.bounds, liveBounds),
+               cached.roi == roi {
+                return cached.frame
+            }
+            guard let frame = FrameGate.downscaleToLuma(image: captured.image, roi: roi) else { return nil }
+            if let seq = captured.hotFrameSequence {
+                lastLumaCache = (seq, captured.windowID, liveBounds, roi, frame)
+            }
+            return frame
+        } catch let error as OpenCUError where error.code == "SCREENSHOT_FAILED" || error.code == "SCREENSHOT_GEOMETRY_MISMATCH" {
+            return nil
+        }
     }
 
     // MARK: - Local Wait & Native Batch Probing
@@ -871,26 +1123,7 @@ final class MacObserver {
 
         var lumaFrame: LumaFrame?
         if captureLuma && liveAlive && sameSelected {
-            let effectiveBounds = usableBounds(measuredBounds) ? measuredBounds : snapshot.bounds
-            let downscaleSize: CGSize?
-            switch roi {
-            case .pixels:
-                downscaleSize = nil
-            case .fullWindow, .normalized:
-                downscaleSize = CGSize(width: LumaFrame.defaultWidth, height: LumaFrame.defaultHeight)
-            }
-            do {
-                let captured = try await captureCGImage(
-                    app: app,
-                    window: expectedWindow,
-                    windowID: liveWindowID ?? snapshot.windowID,
-                    bounds: effectiveBounds,
-                    downscaleTarget: downscaleSize
-                )
-                lumaFrame = FrameGate.downscaleToLuma(image: captured.image, roi: roi)
-            } catch let error as OpenCUError where error.code == "SCREENSHOT_FAILED" || error.code == "SCREENSHOT_GEOMETRY_MISMATCH" {
-                lumaFrame = nil
-            }
+            lumaFrame = try await sampleLumaFrame(snapshot: snapshot, roi: roi)
         }
 
         return WindowStateProbe(
@@ -990,14 +1223,15 @@ final class MacObserver {
     }
 
     /// How WindowServer presents the window: its composited size differs from the
-    /// Accessibility size for a Stage Manager thumbnail, and a hidden window is
-    /// not on screen. No capture permission is needed.
-    private func windowPresentation(_ windowID: CGWindowID) -> (size: CGSize, onscreen: Bool)? {
+    /// Accessibility size for a Stage Manager thumbnail, a hidden window is not on
+    /// screen, and `kCGWindowSharingState == 0` identifies `NSWindowSharingNone`.
+    private func windowPresentation(_ windowID: CGWindowID) -> (size: CGSize, onscreen: Bool, sharingState: Int?)? {
         guard let records = CGWindowListCopyWindowInfo(.optionIncludingWindow, windowID) as? [[String: Any]],
               let record = records.first(where: { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value == windowID }),
               let dictionary = record[kCGWindowBounds as String] as? NSDictionary,
               let rect = CGRect(dictionaryRepresentation: dictionary as CFDictionary) else { return nil }
-        return (rect.size, record[kCGWindowIsOnscreen as String] as? Bool ?? false)
+        let sharing = (record[kCGWindowSharingState as String] as? NSNumber)?.intValue
+        return (rect.size, record[kCGWindowIsOnscreen as String] as? Bool ?? false, sharing)
     }
 
     // Stage Manager can translate or scale rendered windows independently of AX

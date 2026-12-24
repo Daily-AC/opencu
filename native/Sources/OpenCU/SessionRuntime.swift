@@ -153,7 +153,10 @@ struct CoordinateState {
             let ty = MCPProtocol.asFiniteNumber(args["to_y"]) ?? .nan
             return [(fx, fy), (tx, ty)]
         }
-        if (method == "click" || method == "scroll"), args["element_index"] == nil, args["target"] == nil {
+        if (method == "click" || method == "scroll"),
+           args["element_index"] == nil,
+           args["target"] == nil,
+           !(method == "click" && args["ocrTarget"] != nil) {
             let x = MCPProtocol.asFiniteNumber(args["x"]) ?? .nan
             let y = MCPProtocol.asFiniteNumber(args["y"]) ?? .nan
             return [(x, y)]
@@ -191,9 +194,9 @@ struct CoordinateState {
             let actionMethod = action["method"] as? String ?? method
             let coords = Self.points(method: actionMethod, args: action)
             if coords.isEmpty { continue }
-            if index > 0 {
+            if index > 0 && action["guard"] == nil {
                 throw OpenCUError("SCREENSHOT_REQUIRED",
-                    "Action \(index + 1) uses coordinates after an earlier UI action or wait. No actions were sent. End this batch before that action, call get_app_state with includeScreenshot: true, and inspect the new screenshot before continuing.")
+                    "Action \(index + 1) uses coordinates after an earlier UI action or wait without a local guard. No actions were sent. End this batch before that action, call get_app_state with includeScreenshot: true, and inspect the new screenshot before continuing (or attach a local guard on macOS).")
             }
             guard let snap = snapshot, snap.apps.contains(app) else {
                 let why = snapshot != nil ? "The last screenshot belongs to a different app identifier." : reason
@@ -878,6 +881,8 @@ actor WorkerSession {
         var captureOptions: Arguments = [:]
         if let lossless = MCPProtocol.asBool(args["lossless"]) { captureOptions["lossless"] = lossless }
         if let region = args["region"] { captureOptions["region"] = region }
+        if let includeOCR = MCPProtocol.asBool(args["includeOCR"]) { captureOptions["includeOCR"] = includeOCR }
+        if let ocrSince = args["ocrSinceSignature"] as? String { captureOptions["ocrSinceSignature"] = ocrSince }
         var scopeOptions: Arguments = [:]
         if let scope {
             scopeRequestCounter += 1
@@ -951,12 +956,28 @@ actor WorkerSession {
         let unchanged = !disableDiff && waitForText == nil && previous?.text == text && previous?.scope == scope
         lastText[key] = CachedText(text: text, scope: scope)
 
-        let displayText: String
+        var displayText: String
         if unchanged {
             let header = text.split(separator: "\n", omittingEmptySubsequences: false).prefix(3).joined(separator: "\n")
             displayText = "\(header)\nNo accessibility changes."
         } else {
             displayText = text
+        }
+        var ocrMeta: Arguments? = nil
+        if var ocr = state["ocr"] as? Arguments {
+            let summaryText = ocr.removeValue(forKey: "summaryText") as? String
+            ocrMeta = ocr
+            let ocrLine: String
+            if let summaryText, !summaryText.isEmpty {
+                ocrLine = summaryText
+            } else {
+                let sig = ocr["ocrSignature"] as? String ?? ""
+                let count = MCPProtocol.asSafeInt(ocr["lineCount"]).map(Int.init) ?? 0
+                ocrLine = (MCPProtocol.asBool(ocr["changed"]) == false)
+                    ? "OCR unchanged (signature: \(sig), \(count) lines)."
+                    : "OCR (signature: \(sig), \(count) lines)."
+            }
+            displayText += "\n" + ocrLine
         }
         var content: [Arguments] = [["type": "text", "text": displayText]]
         if let shot = state["screenshot"] as? Arguments,
@@ -966,6 +987,7 @@ actor WorkerSession {
         }
         var meta: Arguments = ["opencu/app": appObj, "opencu/engine": "independent"]
         if let ad = state["agentDesktop"] { meta["opencu/agentDesktop"] = ad }
+        if let ocrMeta { meta["opencu/ocr"] = ocrMeta }
         return MCPProtocol.ToolResult(content: content, isError: false, meta: meta)
     }
 
@@ -1014,9 +1036,10 @@ actor WorkerSession {
             throw OpenCUError("INVALID_ARGUMENT", "Unknown OpenCU tool")
         }
         let includeScreenshot = MCPProtocol.asBool(args["includeScreenshot"]) == true
+        let requestsOCR = MCPProtocol.asBool(args["includeOCR"]) == true || args["ocrSinceSignature"] != nil
         if let stop = personStop,
            isInput || method == "activate_app" || method == "run_actions" || method == "wait_for_change"
-           || (stop.code == "STOPPED_BY_PERSON" && method == "get_app_state" && includeScreenshot) {
+           || (stop.code == "STOPPED_BY_PERSON" && method == "get_app_state" && (includeScreenshot || requestsOCR)) {
             throw OpenCUError(stop.code, stop.message)
         }
         if agentDesktop && (isInput || method == "run_actions" || method == "wait_for_change") && desktopLocked {
@@ -1107,10 +1130,12 @@ actor WorkerSession {
                 single.removeValue(forKey: "scope")
                 single["method"] = method
                 actions = [single]
+                let isOCRClick = method == "click" && args["ocrTarget"] != nil
                 var finalOpts: Arguments = [
                     "app": app,
-                    "includeScreenshot": (method == "drag") || ((method == "click" || method == "scroll") && args["element_index"] == nil),
+                    "includeScreenshot": (method == "drag") || ((method == "click" || method == "scroll") && args["element_index"] == nil && !isOCRClick),
                 ]
+                if isOCRClick { finalOpts["includeOCR"] = true }
                 if let sc = args["scope"] { finalOpts["scope"] = sc }
                 options = finalOpts
             }
@@ -1135,6 +1160,8 @@ actor WorkerSession {
                 ]
                 if let lossless = MCPProtocol.asBool(args["lossless"]) { batchParams["lossless"] = lossless }
                 if let region = args["region"] { batchParams["region"] = region }
+                if let includeOCR = MCPProtocol.asBool(args["includeOCR"]) { batchParams["includeOCR"] = includeOCR }
+                if let ocrSince = args["ocrSinceSignature"] as? String { batchParams["ocrSinceSignature"] = ocrSince }
                 if let scope = MCPProtocol.asSafeInt(args["scope"]).map(Int.init) {
                     scopeRequestCounter += 1
                     batchParams["scope"] = scope

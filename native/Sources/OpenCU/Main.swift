@@ -47,6 +47,9 @@ final class Engine {
             try self.requireAllowed("get_app_state", screenshot: true)
             if self.ownsDesktop { try self.desktop.state.requireRunning() }
         }
+        observer.hotFrameProvider = { [weak self] in
+            self?.desktopOwner?.latestHotFrame()
+        }
         presence.onPersonInteraction = { [weak self] in
             self?.focusGuard.cancel()
             self?.input.cancelOpaqueFocusWatch()
@@ -130,11 +133,18 @@ final class Engine {
             return ["state": "inactive", "stoppedByPerson": presence.state.stopped, "parentLocked": desktopLocked(),
                     "ready": false, "workerPID": getpid(), "cleanup": ["ok": true, "cleanupErrors": []]]
         }
-        if method == "agent_desktop_status" { return desktop.status() }
+        if method == "agent_desktop_status" {
+            var status = desktop.status()
+            status["opaqueFocusLatches"] = input.allOpaqueFocusLatchRecords.map(\.json)
+            return status
+        }
         desktop.requestStop(); activeTask?.cancel()
         _ = await activeTask?.result
         if let desktopCleanup { await desktopCleanup.value }
         let result = await desktop.stop()
+        if !desktop.state.stoppedByPerson && (result["state"] as? String) == "inactive" {
+            input.resetOpaqueFocusLatch()
+        }
         presence.desktopVisible = false
         return result
     }
@@ -169,7 +179,10 @@ final class Engine {
         activeInterruption = nil
         defer { activeRequestID = nil; activeInterruption = nil }
         if desktopOwner?.state.stoppedByPerson == true { throw AgentDesktopState.stopError }
-        let screenshot = args["includeScreenshot"] as? Bool ?? false
+        let screenshot = (args["includeScreenshot"] as? Bool ?? false)
+            || (args["includeOCR"] as? Bool ?? false)
+            || (args["ocrSinceSignature"] != nil && !(args["ocrSinceSignature"] is NSNull))
+            || (method == "click" && args["ocrTarget"] != nil && !(args["ocrTarget"] is NSNull))
         let appCall = PresenceState.inputMethods.contains(method) || method == "get_app_state"
         defer { if appCall { presence.finishedCall() } }
         if presence.state.connected, let query = args["app"] as? String, appCall {
@@ -305,6 +318,7 @@ final class Engine {
             }
             let scope = try resolveScopeSelection(args: args, app: app, query: query)
             let captureOptions = try CaptureOptions.parse(args)
+            let ocrOptions = try OCROptions.parse(args)
             // A failed read must not leave a previous window usable for input.
             snapshot = nil
             let admitted = ownsDesktop ? try await desktop.prepareObservation(app, explicit: args["desktopExplicitObservation"] as? Bool == true) : true
@@ -318,10 +332,12 @@ final class Engine {
                 app,
                 includeScreenshot: admitted && (args["includeScreenshot"] as? Bool ?? false),
                 captureOptions: captureOptions,
+                ocrOptions: admitted ? ocrOptions : OCROptions(),
                 reduced: ownsDesktop && !admitted,
                 scope: scope,
                 agentDesktopAdmitted: ownsDesktop && admitted,
-                opaqueFocusLatched: input.isOpaqueFocusLatched(pid: app.pid)
+                opaqueFocusLatched: input.isOpaqueFocusLatched(pid: app.pid),
+                opaqueFocusLatchRecord: input.opaqueFocusLatchRecord(pid: app.pid)
             )
             if let observedGeneration { try desktop.state.requireGeneration(observedGeneration) }
             var result = state.json
@@ -343,7 +359,28 @@ final class Engine {
         }
         // An action may change geometry even when it ultimately reports failure.
         snapshot = current.withoutScreenshot()
-        let effect = try await executeSingleInput(method: method, args: args, app: app, current: current)
+        var resolvedScreenPoint: CGPoint? = nil
+        var actionDescriptionOverride: String? = nil
+        if method == "click", let rawOCRTarget = args["ocrTarget"], !(rawOCRTarget is NSNull) {
+            let ocrTarget = try OCRTarget.parse(rawOCRTarget)
+            try requireAllowed("click", screenshot: true)
+            let (ocrResult, liveBounds) = try await observer.recognizeWindowOCR(
+                snapshot: current,
+                region: ocrTarget.region,
+                locateSubstring: ocrTarget.match == .contains ? ocrTarget.text : nil
+            )
+            let matched = try VisionOCR.matchTarget(ocrTarget, in: ocrResult.lines, windowSize: liveBounds.size)
+            resolvedScreenPoint = CGPoint(x: liveBounds.minX + matched.center.x, y: liveBounds.minY + matched.center.y)
+            actionDescriptionOverride = "click(ocr:\(ocrTarget.text.prefix(24)))"
+        }
+        let effect = try await executeSingleInput(
+            method: method,
+            args: args,
+            app: app,
+            current: current,
+            resolvedScreenPoint: resolvedScreenPoint,
+            actionDescriptionOverride: actionDescriptionOverride
+        )
         if effect.requiresObservation { snapshot = nil }
         var result = effect.actionResult
         if input.lastActionWasSynchronous && !effect.requiresObservation {
@@ -358,7 +395,9 @@ final class Engine {
         method: String,
         args: Arguments,
         app: TargetApp,
-        current: WindowSnapshot
+        current: WindowSnapshot,
+        resolvedScreenPoint: CGPoint? = nil,
+        actionDescriptionOverride: String? = nil
     ) async throws -> MenuEffect {
         try requireAllowed(method)
         if ownsDesktop { try desktop.requireContinuation() }
@@ -380,7 +419,8 @@ final class Engine {
         }
         do {
             desktopOwner?.work(.operating)
-            let effect = try await input.perform(method: method, args: args, snapshot: current)
+            let effect = try await input.perform(method: method, args: args, snapshot: current, resolvedScreenPoint: resolvedScreenPoint, actionDescriptionOverride: actionDescriptionOverride)
+            observer.noteInputCompleted()
             if effect.requiresObservation { desktopOwner?.clearActivity() }
             observer.record(effect, pid: app.pid)
             return effect
@@ -426,6 +466,7 @@ final class Engine {
         scope: ScopeSelection<MacScopeRoot>.Selection?
     ) async throws -> Arguments {
         let captureOptions = try CaptureOptions.parse(args)
+        let ocrOptions = try OCROptions.parse(args)
         snapshot = nil
         let admitted = ownsDesktop ? try await desktop.prepareObservation(app, explicit: false) : true
         observer.requireWindowAllowed = ownsDesktop && admitted ? { [weak self] candidate in
@@ -438,10 +479,12 @@ final class Engine {
             app,
             includeScreenshot: admitted && includeScreenshot,
             captureOptions: captureOptions,
+            ocrOptions: admitted ? ocrOptions : OCROptions(),
             reduced: ownsDesktop && !admitted,
             scope: scope,
             agentDesktopAdmitted: ownsDesktop && admitted,
-            opaqueFocusLatched: input.isOpaqueFocusLatched(pid: app.pid)
+            opaqueFocusLatched: input.isOpaqueFocusLatched(pid: app.pid),
+            opaqueFocusLatchRecord: input.opaqueFocusLatchRecord(pid: app.pid)
         )
         if let observedGeneration { try desktop.state.requireGeneration(observedGeneration) }
         var result = state.json
@@ -486,6 +529,15 @@ final class Engine {
 
         let eventSource = AXChangeEventSource(pid: app.pid, window: targetWindow)
         defer { eventSource.stop() }
+        var frameSubID: UUID?
+        let frameWakeStream: AsyncStream<UInt64>? = (ownsDesktop && spec.needsLuma) ? AsyncStream<UInt64> { continuation in
+            let id = desktop.subscribeHotFrames { seq in continuation.yield(seq) }
+            frameSubID = id
+            continuation.onTermination = { _ in
+                Task { @MainActor [weak self] in self?.desktopOwner?.unsubscribeHotFrames(id) }
+            }
+        } : nil
+        defer { if let frameSubID { desktopOwner?.unsubscribeHotFrames(frameSubID) } }
 
         let waitResult: WaitResult
         desktopOwner?.work(.watching)
@@ -514,14 +566,16 @@ final class Engine {
                         nowMs: ProcessInfo.processInfo.systemUptime * 1000.0
                     )
                 },
-                eventStream: eventSource.stream
+                eventStream: eventSource.stream,
+                frameWakeStream: frameWakeStream
             )
         } catch let error as OpenCUError where error.code == "WINDOW_CHANGED" {
             snapshot = nil
             throw error
         }
 
-        try requireAllowed("wait_for_change", screenshot: spec.includeScreenshot)
+        let ocrOptions = try OCROptions.parse(args)
+        try requireAllowed("wait_for_change", screenshot: spec.includeScreenshot || ocrOptions.requested)
         try Task.checkCancellation()
 
         let settled = try await observeSettledState(
@@ -545,9 +599,10 @@ final class Engine {
     ) async throws -> Any {
         let steps = try BatchStep.parseSteps(args["actions"])
         _ = try CaptureOptions.parse(args)
+        let ocrOptions = try OCROptions.parse(args)
         // Even a wait-only desktop batch needs an admitted generation for
         // checkSafety. A normal worker still allows a delay without a snapshot.
-        let needsSnapshot = ownsDesktop || steps.contains { $0.method != "wait" || $0.until != nil }
+        let needsSnapshot = ownsDesktop || steps.contains { $0.method != "wait" || $0.until != nil || $0.stepGuard != nil }
         if ownsDesktop { try desktop.requireInput(app, snapshot: snapshot) }
         defer { if ownsDesktop { desktop.endInput() } }
 
@@ -566,8 +621,15 @@ final class Engine {
 
         let scope = try resolveScopeSelection(args: args, app: app, query: query)
         let hasFreshScreenshot = activeSnapshot?.screenshotWidth != nil && activeSnapshot?.screenshotHeight != nil
+        let initialCoordSnapshot = hasFreshScreenshot ? activeSnapshot : nil
         let baselineDialogs = Set(activeSnapshot?.activeDialogs.map(\.id) ?? [])
         var lastStepSynchronous = false
+        let batchNeedsLumaGuard = steps.contains { $0.stepGuard?.needsLuma == true }
+        var batchLumaBaseline: LumaFrame? = nil
+        if batchNeedsLumaGuard, let initial = activeSnapshot {
+            try requireAllowed("run_actions", screenshot: true)
+            batchLumaBaseline = try await observer.sampleLumaFrame(snapshot: initial, roi: .fullWindow)
+        }
 
         let outcome = try await BatchRunner.run(
             steps: steps,
@@ -588,7 +650,7 @@ final class Engine {
             checkWindowState: { [weak self] step, needElements in
                 guard let self else { throw CancellationError() }
                 guard let current = activeSnapshot else {
-                    if step.method == "wait" && step.until == nil {
+                    if step.method == "wait" && step.until == nil && step.stepGuard == nil {
                         return BatchWindowCheck(sameWindow: true)
                     }
                     throw OpenCUError("OBSERVATION_REQUIRED", "Read this application's state before sending input.")
@@ -600,7 +662,42 @@ final class Engine {
                 }
                 return result.check
             },
-            executeStep: { [weak self] step, _, resolvedElementIndex in
+            checkGuard: { [weak self] stepGuard, _ in
+                guard let self else { throw CancellationError() }
+                guard let current = activeSnapshot else {
+                    throw OpenCUError("OBSERVATION_REQUIRED", "Read this application's state before evaluating local guard.")
+                }
+                try self.requireAllowed("run_actions", screenshot: true)
+                var ocrLines: [OCRLine]? = nil
+                var ocrSig: String? = nil
+                var liveBounds = current.bounds
+                if stepGuard.needsOCR {
+                    let ocr = try await self.observer.recognizeWindowOCR(
+                        snapshot: current,
+                        region: stepGuard.region,
+                        waitForFreshHotFrame: true
+                    )
+                    ocrLines = ocr.result.lines
+                    ocrSig = ocr.result.signature
+                    liveBounds = ocr.liveBounds
+                }
+                var lumaCurrent: LumaFrame? = nil
+                if stepGuard.needsLuma {
+                    lumaCurrent = try await self.observer.sampleLumaFrame(
+                        snapshot: current,
+                        roi: .fullWindow,
+                        waitForFreshHotFrame: true
+                    )
+                }
+                return stepGuard.evaluate(
+                    ocrLines: ocrLines,
+                    ocrSignature: ocrSig,
+                    lumaBaseline: batchLumaBaseline,
+                    lumaCurrent: lumaCurrent,
+                    windowSize: liveBounds.size
+                )
+            },
+            executeStep: { [weak self] step, stepIndex, resolvedElementIndex in
                 guard let self else { throw CancellationError() }
                 if step.method == "wait" {
                     lastStepSynchronous = true
@@ -614,14 +711,60 @@ final class Engine {
                     try await Task.sleep(nanoseconds: ms * 1_000_000)
                     return .ok
                 }
-                guard let stepSnapshot = activeSnapshot else {
+                guard let baseSnapshot = activeSnapshot else {
                     throw OpenCUError("OBSERVATION_REQUIRED", "Read this application's state before sending input.")
                 }
                 var stepArgs = step.params
                 if let resolvedElementIndex {
                     stepArgs["element_index"] = resolvedElementIndex
                 }
-                let consumed = stepSnapshot.withoutScreenshot()
+                // For guarded index > 0 raw coordinate steps, re-attach the verified pre-batch
+                // screenshot geometry strictly for this step AFTER its local guard has passed;
+                // self.snapshot remains screenshot-less outside the batch.
+                let stepSnapshot: WindowSnapshot
+                if stepIndex > 0, step.usesCoordinates, step.stepGuard != nil, let ref = initialCoordSnapshot {
+                    stepSnapshot = WindowSnapshot(
+                        app: baseSnapshot.app,
+                        window: baseSnapshot.window,
+                        bounds: ref.bounds,
+                        windowID: baseSnapshot.windowID,
+                        elements: baseSnapshot.elements,
+                        elementPaths: baseSnapshot.elementPaths,
+                        elementTraits: baseSnapshot.elementTraits,
+                        screenshotWidth: ref.screenshotWidth,
+                        screenshotHeight: ref.screenshotHeight,
+                        screenshotBounds: ref.screenshotBounds,
+                        windowIsOpaque: baseSnapshot.windowIsOpaque,
+                        agentDesktopAdmitted: baseSnapshot.agentDesktopAdmitted,
+                        elementSummaries: baseSnapshot.elementSummaries,
+                        activeDialogs: baseSnapshot.activeDialogs
+                    )
+                } else {
+                    stepSnapshot = baseSnapshot
+                }
+
+                var resolvedScreenPoint: CGPoint? = nil
+                var actionDescOverride: String? = nil
+                if let ocrTarget = step.ocrTarget {
+                    try self.requireAllowed("run_actions", screenshot: true)
+                    let (ocrResult, liveBounds) = try await self.observer.recognizeWindowOCR(
+                        snapshot: baseSnapshot,
+                        region: ocrTarget.region,
+                        locateSubstring: ocrTarget.match == .contains ? ocrTarget.text : nil,
+                        waitForFreshHotFrame: true
+                    )
+                    let matched = try VisionOCR.matchTarget(
+                        ocrTarget,
+                        in: ocrResult.lines,
+                        windowSize: liveBounds.size,
+                        stepNumber: stepIndex + 1,
+                        stepsCompleted: stepIndex
+                    )
+                    resolvedScreenPoint = CGPoint(x: liveBounds.minX + matched.center.x, y: liveBounds.minY + matched.center.y)
+                    actionDescOverride = "click(ocr:\(ocrTarget.text.prefix(24)))"
+                }
+
+                let consumed = baseSnapshot.withoutScreenshot()
                 activeSnapshot = consumed
                 self.snapshot = consumed
 
@@ -629,7 +772,9 @@ final class Engine {
                     method: step.method,
                     args: stepArgs,
                     app: app,
-                    current: stepSnapshot
+                    current: stepSnapshot,
+                    resolvedScreenPoint: resolvedScreenPoint,
+                    actionDescriptionOverride: actionDescOverride
                 )
                 lastStepSynchronous = self.input.lastActionWasSynchronous && !effect.requiresObservation
                 if effect.requiresObservation {
@@ -646,6 +791,15 @@ final class Engine {
                 }
                 let eventSource = AXChangeEventSource(pid: app.pid, window: targetWindow)
                 defer { eventSource.stop() }
+                var frameSubID: UUID?
+                let frameWakeStream: AsyncStream<UInt64>? = (self.ownsDesktop && untilSpec.needsLuma) ? AsyncStream<UInt64> { continuation in
+                    let id = self.desktop.subscribeHotFrames { seq in continuation.yield(seq) }
+                    frameSubID = id
+                    continuation.onTermination = { _ in
+                        Task { @MainActor [weak self] in self?.desktopOwner?.unsubscribeHotFrames(id) }
+                    }
+                } : nil
+                defer { if let frameSubID { self.desktopOwner?.unsubscribeHotFrames(frameSubID) } }
                 self.desktopOwner?.work(.watching)
                 let waitResult = try await ChangeWatcherRunner.run(
                     spec: untilSpec,
@@ -671,7 +825,8 @@ final class Engine {
                             nowMs: ProcessInfo.processInfo.systemUptime * 1000.0
                         )
                     },
-                    eventStream: eventSource.stream
+                    eventStream: eventSource.stream,
+                    frameWakeStream: frameWakeStream
                 )
                 if waitResult.matched, let refreshed = try? self.observer.checkBatchWindowState(for: current, needElements: true).refreshedSnapshot {
                     activeSnapshot = refreshed
@@ -713,7 +868,7 @@ final class Engine {
                 }
                 let includeScreenshot = args["includeScreenshot"] as? Bool ?? false
                 do {
-                    try requireAllowed("get_app_state", screenshot: includeScreenshot)
+                    try requireAllowed("get_app_state", screenshot: includeScreenshot || ocrOptions.requested)
                     result["state"] = try await observeSettledState(
                         app: app,
                         args: args,

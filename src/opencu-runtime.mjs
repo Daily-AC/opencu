@@ -289,10 +289,12 @@ export class OpenCURuntime {
   }
 
   async #observe(method, args, signal, explicit = false) {
-    const { app, includeScreenshot = false, lossless, region, waitForText, waitTimeoutMs = 5000, scope } = args;
+    const { app, includeScreenshot = false, lossless, region, includeOCR, ocrSinceSignature, waitForText, waitTimeoutMs = 5000, scope } = args;
     const captureOptions = {
       ...(lossless !== undefined ? { lossless } : {}),
       ...(region !== undefined ? { region } : {}),
+      ...(includeOCR !== undefined ? { includeOCR } : {}),
+      ...(ocrSinceSignature !== undefined ? { ocrSinceSignature } : {}),
     };
     const scopeOptions = scope === undefined ? {} : { scope, scopeRequest: String(++this.#scopeRequest) };
     const deadline = Date.now() + waitTimeoutMs;
@@ -326,9 +328,21 @@ export class OpenCURuntime {
     const scope = state.scopeRoot ?? null;
     const unchanged = !disableDiff && !waitForText && previous?.text === state.text && previous.scope === scope;
     this.#lastText.set(key, { text: state.text, scope });
-    const content = [{ type: 'text', text: unchanged ? `${state.text.split('\n').slice(0, 3).join('\n')}\nNo accessibility changes.` : state.text }];
+    let displayText = unchanged ? `${state.text.split('\n').slice(0, 3).join('\n')}\nNo accessibility changes.` : state.text;
+    let ocrMeta;
+    if (state.ocr && typeof state.ocr === 'object') {
+      const { summaryText, ...rest } = state.ocr;
+      ocrMeta = rest;
+      const ocrText = typeof summaryText === 'string' && summaryText
+        ? summaryText
+        : (rest.changed === false
+          ? `OCR unchanged (signature: ${rest.ocrSignature ?? ''}, ${rest.lineCount ?? 0} lines).`
+          : `OCR (signature: ${rest.ocrSignature ?? ''}, ${rest.lineCount ?? 0} lines).`);
+      displayText = `${displayText}\n${ocrText}`;
+    }
+    const content = [{ type: 'text', text: displayText }];
     if (state.screenshot) content.push({ type: 'image', data: state.screenshot.data, mimeType: state.screenshot.mimeType });
-    return { content, _meta: { 'opencu/app': state.app, 'opencu/engine': 'independent', ...(state.agentDesktop ? { 'opencu/agentDesktop': state.agentDesktop } : {}) } };
+    return { content, _meta: { 'opencu/app': state.app, 'opencu/engine': 'independent', ...(state.agentDesktop ? { 'opencu/agentDesktop': state.agentDesktop } : {}), ...(ocrMeta ? { 'opencu/ocr': ocrMeta } : {}) } };
   }
 
   async call(method, args, signal) {
@@ -344,8 +358,14 @@ export class OpenCURuntime {
       // Preserve the person's stop even when local coordinate validation would
       // otherwise mask it. Text reads keep the same connection and remain usable.
       if (this.#personStop && (inputs.has(method) || ['activate_app', 'run_actions', 'wait_for_change'].includes(method)
-          || this.#personStop.code === 'STOPPED_BY_PERSON' && method === 'get_app_state' && args.includeScreenshot)) {
+          || this.#personStop.code === 'STOPPED_BY_PERSON' && method === 'get_app_state' && (args.includeScreenshot || args.includeOCR || args.ocrSinceSignature))) {
         throw Object.assign(new Error(this.#personStop.message), { code: this.#personStop.code });
+      }
+      if (this.#platform !== 'darwin' && (args.includeOCR || args.ocrSinceSignature !== undefined)) {
+        throw Object.assign(new Error('On-device Vision OCR (includeOCR / ocrSinceSignature) is currently supported on macOS only.'), { code: 'UNSUPPORTED_PLATFORM' });
+      }
+      if (this.#platform !== 'darwin' && method === 'click' && args.ocrTarget !== undefined) {
+        throw Object.assign(new Error('OCR target clicking (ocrTarget) is currently supported on macOS only.'), { code: 'UNSUPPORTED_PLATFORM' });
       }
       if (this.#agentDesktop && (inputs.has(method) || method === 'run_actions' || method === 'wait_for_change')) {
         if (this.#desktopLocked) throw Object.assign(new Error('macOS is locked. Unlock and read fresh state.'), { code: 'SCREEN_LOCKED' });
@@ -414,21 +434,25 @@ export class OpenCURuntime {
         const { app, scope, ...parameters } = args;
         const actions = method === 'run_actions' ? args.actions : [{ method, ...parameters }];
         options = method === 'run_actions' ? args : {
-          app, scope, includeScreenshot: method === 'drag' || ['click', 'scroll'].includes(method) && args.element_index === undefined,
+          app, scope,
+          includeScreenshot: method === 'drag' || (['click', 'scroll'].includes(method) && args.element_index === undefined && !(method === 'click' && args.ocrTarget !== undefined)),
+          ...(method === 'click' && args.ocrTarget !== undefined ? { includeOCR: true } : {}),
         };
         if (actions.some(action => !inputs.has(action.method) && action.method !== 'wait')) throw new Error('Unknown input operation in batch; no input was sent.');
         if (actions.some(action => action.method === 'wait' && (!Number.isInteger(action.ms) || action.ms < 1 || action.ms > 15000))) {
           throw Object.assign(new Error('wait.ms must be an integer from 1 to 15000; no input was sent.'), { code: 'INVALID_ARGUMENT' });
         }
         if (method === 'run_actions' && this.#platform !== 'darwin'
-            && actions.some(action => action.until !== undefined || action.target !== undefined)) {
-          throw Object.assign(new Error('Inline until predicates and semantic target matching in run_actions are currently supported on macOS only; no input was sent.'), { code: 'UNSUPPORTED_PLATFORM' });
+            && actions.some(action => action.until !== undefined || action.target !== undefined || action.ocrTarget !== undefined || action.guard !== undefined)) {
+          throw Object.assign(new Error('Inline until predicates, semantic/OCR target matching, and local step guards in run_actions are currently supported on macOS only; no input was sent.'), { code: 'UNSUPPORTED_PLATFORM' });
         }
         if (method === 'run_actions' && this.#platform === 'darwin') {
           const scopeOptions = scope === undefined ? {} : { scope, scopeRequest: String(++this.#scopeRequest) };
           const captureOptions = {
             ...(args.lossless !== undefined ? { lossless: args.lossless } : {}),
             ...(args.region !== undefined ? { region: args.region } : {}),
+            ...(args.includeOCR !== undefined ? { includeOCR: args.includeOCR } : {}),
+            ...(args.ocrSinceSignature !== undefined ? { ocrSinceSignature: args.ocrSinceSignature } : {}),
           };
           let batchResult;
           try {

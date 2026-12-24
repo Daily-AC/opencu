@@ -383,5 +383,20 @@ test('non-macOS platforms refuse inline until and semantic targets before sendin
   });
   assert.equal(resTarget.isError, true);
   assert.equal(resTarget._meta['opencu/error'], 'UNSUPPORTED_PLATFORM');
+
+  const resOCRState = await win.call('get_app_state', { app: 'Issue5Fixture', includeOCR: true });
+  assert.equal(resOCRState.isError, true);
+  assert.equal(resOCRState._meta['opencu/error'], 'UNSUPPORTED_PLATFORM');
+
+  const resOCRClick = await win.call('click', { app: 'Issue5Fixture', ocrTarget: 'Save' });
+  assert.equal(resOCRClick.isError, true);
+  assert.equal(resOCRClick._meta['opencu/error'], 'UNSUPPORTED_PLATFORM');
+
+  const resGuard = await win.call('run_actions', {
+    app: 'Issue5Fixture',
+    actions: [{ method: 'press_key', key: 'Return', guard: { ocrContains: 'Ready' } }],
+  });
+  assert.equal(resGuard.isError, true);
+  assert.equal(resGuard._meta['opencu/error'], 'UNSUPPORTED_PLATFORM');
   assert.deepEqual(await win.calls(), []);
 });

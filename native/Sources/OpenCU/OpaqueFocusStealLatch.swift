@@ -2,20 +2,67 @@ import AppKit
 import ApplicationServices
 import Foundation
 
+struct OpaqueFocusStealRecord: Equatable {
+    let targetPID: pid_t
+    let triggeringAction: String
+    let phase: String
+    let restoredFrontmostPID: pid_t?
+    let recordedAt: TimeInterval
+
+    var guidance: String {
+        if triggeringAction.hasPrefix("press_key(") {
+            return "Avoid repeating \(triggeringAction) on this custom-drawn window; prefer clicking the target control (for example the Send button via ocrTarget or coordinates), or call agent_desktop stop followed by agent_desktop start to begin a clean virtual-display session."
+        }
+        return "Avoid repeating \(triggeringAction) on this custom-drawn window (prefer clicking visible controls or exposed AX actions), or call agent_desktop stop followed by agent_desktop start to begin a clean virtual-display session."
+    }
+
+    var json: Arguments {
+        var out: Arguments = [
+            "targetPID": Int(targetPID),
+            "triggeringAction": triggeringAction,
+            "phase": phase,
+            "restoredPreviousForeground": restoredFrontmostPID != nil,
+            "guidance": guidance,
+        ]
+        if let restoredFrontmostPID {
+            out["restoredFrontmostPID"] = Int(restoredFrontmostPID)
+        }
+        return out
+    }
+}
+
 /// Pure state machine for per-session focus-steal detection on background opaque windows.
 /// No AppKit/AX/clock calls: the runtime wrapper supplies frontmost PIDs, timestamps and human-input age.
 struct OpaqueFocusStealState {
     struct ActiveGuard: Equatable {
         let targetPID: pid_t
         var previousFrontmostPID: pid_t?
+        let actionDescription: String
         var stolenDetected: Bool = false
         var restoreRequested: Bool = false
+
+        init(targetPID: pid_t, previousFrontmostPID: pid_t?, actionDescription: String = "background_input",
+             stolenDetected: Bool = false, restoreRequested: Bool = false) {
+            self.targetPID = targetPID
+            self.previousFrontmostPID = previousFrontmostPID
+            self.actionDescription = actionDescription
+            self.stolenDetected = stolenDetected
+            self.restoreRequested = restoreRequested
+        }
     }
 
     struct PostWatch: Equatable {
         let targetPID: pid_t
         var previousFrontmostPID: pid_t?
+        let actionDescription: String
         let expiresAt: TimeInterval
+
+        init(targetPID: pid_t, previousFrontmostPID: pid_t?, actionDescription: String = "background_input", expiresAt: TimeInterval) {
+            self.targetPID = targetPID
+            self.previousFrontmostPID = previousFrontmostPID
+            self.actionDescription = actionDescription
+            self.expiresAt = expiresAt
+        }
     }
 
     enum Action: Equatable {
@@ -34,6 +81,7 @@ struct OpaqueFocusStealState {
     static let defaultPostWatchSeconds: Double = 2.0
 
     private(set) var latchedPIDs: Set<pid_t> = []
+    private(set) var latchRecords: [pid_t: OpaqueFocusStealRecord] = [:]
     private(set) var activeGuard: ActiveGuard?
     private(set) var postWatch: PostWatch?
 
@@ -41,26 +89,44 @@ struct OpaqueFocusStealState {
         latchedPIDs.contains(pid)
     }
 
+    func latchRecord(pid: pid_t) -> OpaqueFocusStealRecord? {
+        latchRecords[pid]
+    }
+
     var hasTrippedActiveGuard: Bool {
         activeGuard?.stolenDetected == true
     }
 
-    static func latchedError(alreadyLatched: Bool) -> OpenCUError {
+    static func latchedError(alreadyLatched: Bool, record: OpaqueFocusStealRecord? = nil) -> OpenCUError {
+        if let record {
+            if alreadyLatched {
+                return OpenCUError(
+                    errorCode,
+                    "Background input for this custom-drawn window is disabled for the rest of this session because \(record.triggeringAction) previously caused the application to steal foreground focus. \(record.guidance) No input was sent.",
+                    details: record.json
+                )
+            }
+            return OpenCUError(
+                errorCode,
+                "This custom-drawn window stole foreground focus during \(record.triggeringAction). Foreground was restored and background input for this application is now latched disabled for this session. \(record.guidance)",
+                details: record.json
+            )
+        }
         if alreadyLatched {
             return OpenCUError(
                 errorCode,
-                "Background input for this custom-drawn window is disabled for the rest of this session because the application previously stole foreground focus. No input was sent."
+                "Background input for this custom-drawn window is disabled for the rest of this session because the application previously stole foreground focus. Call agent_desktop stop then start to begin a clean session. No input was sent."
             )
         }
         return OpenCUError(
             errorCode,
-            "This custom-drawn window stole foreground focus during background input. Background input for this application is now latched disabled for the rest of this session."
+            "This custom-drawn window stole foreground focus during background input. Background input for this application is now latched disabled for the rest of this session. Call agent_desktop stop then start to begin a clean session."
         )
     }
 
-    mutating func begin(targetPID: pid_t, frontmostPID: pid_t?) throws {
+    mutating func begin(targetPID: pid_t, frontmostPID: pid_t?, actionDescription: String = "background_input") throws {
         if latchedPIDs.contains(targetPID) {
-            throw Self.latchedError(alreadyLatched: true)
+            throw Self.latchedError(alreadyLatched: true, record: latchRecords[targetPID])
         }
         postWatch = nil
         guard frontmostPID != targetPID else {
@@ -69,7 +135,7 @@ struct OpaqueFocusStealState {
             return
         }
         let validPrevious = frontmostPID.flatMap { $0 > 0 && $0 != targetPID ? $0 : nil }
-        activeGuard = ActiveGuard(targetPID: targetPID, previousFrontmostPID: validPrevious)
+        activeGuard = ActiveGuard(targetPID: targetPID, previousFrontmostPID: validPrevious, actionDescription: actionDescription)
     }
 
     mutating func observeFrontmost(
@@ -85,11 +151,21 @@ struct OpaqueFocusStealState {
                     return .none
                 }
                 latchedPIDs.insert(current.targetPID)
+                let restoreTarget = (current.previousFrontmostPID.flatMap { $0 > 0 && $0 != current.targetPID ? $0 : nil })
+                if latchRecords[current.targetPID] == nil {
+                    latchRecords[current.targetPID] = OpaqueFocusStealRecord(
+                        targetPID: current.targetPID,
+                        triggeringAction: current.actionDescription,
+                        phase: "during_action",
+                        restoredFrontmostPID: restoreTarget,
+                        recordedAt: now
+                    )
+                }
                 current.stolenDetected = true
                 if !current.restoreRequested {
                     current.restoreRequested = true
                     activeGuard = current
-                    if let prev = current.previousFrontmostPID, prev > 0, prev != current.targetPID {
+                    if let prev = restoreTarget {
                         return .tripAndRestore(previousPID: prev)
                     }
                     return .tripWithoutRestore
@@ -116,7 +192,17 @@ struct OpaqueFocusStealState {
                 return .none
             }
             latchedPIDs.insert(watch.targetPID)
-            if let prev = watch.previousFrontmostPID, prev > 0, prev != watch.targetPID {
+            let restoreTarget = (watch.previousFrontmostPID.flatMap { $0 > 0 && $0 != watch.targetPID ? $0 : nil })
+            if latchRecords[watch.targetPID] == nil {
+                latchRecords[watch.targetPID] = OpaqueFocusStealRecord(
+                    targetPID: watch.targetPID,
+                    triggeringAction: watch.actionDescription,
+                    phase: "post_action_watch",
+                    restoredFrontmostPID: restoreTarget,
+                    recordedAt: now
+                )
+            }
+            if let prev = restoreTarget {
                 return .tripAndRestore(previousPID: prev)
             }
             return .tripWithoutRestore
@@ -160,6 +246,7 @@ struct OpaqueFocusStealState {
             postWatch = PostWatch(
                 targetPID: completed.targetPID,
                 previousFrontmostPID: completed.previousFrontmostPID,
+                actionDescription: completed.actionDescription,
                 expiresAt: now + postWatchSeconds
             )
         }
@@ -169,6 +256,15 @@ struct OpaqueFocusStealState {
     /// Cancels in-flight and post-action watching (e.g. on person interaction or disconnect)
     /// without ever clearing already-latched PIDs for this session.
     mutating func cancelWatching() {
+        activeGuard = nil
+        postWatch = nil
+    }
+
+    /// Cleanly resets per-session latches when an explicit `agent_desktop stop` ends the session
+    /// so the next virtual-display session starts without stale focus-steal locks.
+    mutating func resetSession() {
+        latchedPIDs.removeAll()
+        latchRecords.removeAll()
         activeGuard = nil
         postWatch = nil
     }
@@ -245,9 +341,17 @@ final class OpaqueFocusStealLatch {
         state.isLatched(pid: pid)
     }
 
+    func latchRecord(pid: pid_t) -> OpaqueFocusStealRecord? {
+        state.latchRecord(pid: pid)
+    }
+
+    var allLatchRecords: [OpaqueFocusStealRecord] {
+        state.latchRecords.values.sorted { $0.targetPID < $1.targetPID }
+    }
+
     func checkNotLatched(pid: pid_t) throws {
         if state.isLatched(pid: pid) {
-            throw OpaqueFocusStealState.latchedError(alreadyLatched: true)
+            throw OpaqueFocusStealState.latchedError(alreadyLatched: true, record: state.latchRecord(pid: pid))
         }
     }
 
@@ -256,7 +360,13 @@ final class OpaqueFocusStealLatch {
         activeOnTrip = nil
     }
 
+    func resetSession() {
+        state.resetSession()
+        activeOnTrip = nil
+    }
+
     func checkActiveTrip(onTrip localOnTrip: (() -> Void)? = nil) throws {
+        let targetPID = state.activeGuard?.targetPID
         let current = currentNonPresenceFrontmostPID()
         let action = state.observeFrontmost(
             pid: current,
@@ -267,7 +377,7 @@ final class OpaqueFocusStealLatch {
         if state.hasTrippedActiveGuard {
             localOnTrip?()
             onTrip?()
-            throw OpaqueFocusStealState.latchedError(alreadyLatched: false)
+            throw OpaqueFocusStealState.latchedError(alreadyLatched: false, record: targetPID.flatMap { state.latchRecord(pid: $0) })
         }
     }
 
@@ -286,6 +396,7 @@ final class OpaqueFocusStealLatch {
 
     func guardOpaqueAction<T>(
         snapshot: WindowSnapshot,
+        actionDescription: String = "background_input",
         settleNanoseconds: UInt64 = 90_000_000,
         onTrip localOnTrip: @escaping () -> Void,
         operation: () async throws -> T
@@ -294,6 +405,7 @@ final class OpaqueFocusStealLatch {
             targetPID: snapshot.app.pid,
             isOpaque: snapshot.isOpaque,
             isFrontmost: snapshot.app.isFrontmost,
+            actionDescription: actionDescription,
             settleNanoseconds: settleNanoseconds,
             onTrip: localOnTrip,
             operation: operation
@@ -304,6 +416,7 @@ final class OpaqueFocusStealLatch {
         targetPID: pid_t,
         isOpaque: Bool,
         isFrontmost: Bool,
+        actionDescription: String = "background_input",
         settleNanoseconds: UInt64 = 90_000_000,
         onTrip localOnTrip: @escaping () -> Void,
         operation: () async throws -> T
@@ -312,7 +425,7 @@ final class OpaqueFocusStealLatch {
             return try await operation()
         }
         let frontPID = currentNonPresenceFrontmostPID()
-        try state.begin(targetPID: targetPID, frontmostPID: frontPID)
+        try state.begin(targetPID: targetPID, frontmostPID: frontPID, actionDescription: actionDescription)
         activeOnTrip = localOnTrip
         defer { activeOnTrip = nil }
 
@@ -351,7 +464,7 @@ final class OpaqueFocusStealLatch {
             }
             localOnTrip()
             onTrip?()
-            throw OpaqueFocusStealState.latchedError(alreadyLatched: false)
+            throw OpaqueFocusStealState.latchedError(alreadyLatched: false, record: state.latchRecord(pid: targetPID))
         }
 
         switch result {

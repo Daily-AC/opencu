@@ -33,4 +33,16 @@ struct AgentDesktopCapturePolicy {
         let ratio = min(1, Double(fit.width) / Double(max(1, width)), Double(fit.height) / Double(max(1, height)))
         return (max(1, Int(Double(width) * ratio)), max(1, Int(Double(height) * ratio)))
     }
+
+    /// Controlled 1x crisp resolution for the owned virtual-display hot frame ring buffer.
+    /// Keeps exact 1:1 point-to-pixel geometry for FrameGate, OCR and 1x screenshots while
+    /// bounding RAM/GPU overhead (never upscaled above native backing pixels).
+    static func hotBufferSize(logicalWidth: Int, logicalHeight: Int,
+                              nativeWidth: Int, nativeHeight: Int) -> (width: Int, height: Int) {
+        let w = min(max(1, logicalWidth), max(1, nativeWidth))
+        let h = min(max(1, logicalHeight), max(1, nativeHeight))
+        let maxEdge = 4096
+        let ratio = min(1.0, Double(maxEdge) / Double(max(w, h)))
+        return (max(1, Int((Double(w) * ratio).rounded())), max(1, Int((Double(h) * ratio).rounded())))
+    }
 }

@@ -29,11 +29,11 @@ enum MCPProtocol {
 
     /// Compact macOS instructions matching `src/server.mjs` (Darwin) 1-to-1.
     static let instructions = [
-        "Control macOS apps locally with OpenCU. Read get_app_state before input; prefer element indexes; request includeScreenshot: true before coordinates.",
-        "Actions return updated state; run_actions runs up to 16 steps in-process with semantic target {role,title,identifier} (MACRO_DRIFT on mismatch) and inline until waits; use wait_for_change for bounded event waits. Unconfirmed AX actions stop batches without replay; read get_app_state before continuing.",
-        "Use paste for Unicode/multiline text. Verify results before reporting success. Input runs in background; call activate_app only when foreground is needed. Do not operate one app concurrently across sessions.",
-        "STOPPED_BY_PERSON stops this connection permanently: never reconnect or retry without explicit permission (text-only reads stay allowed outside agent_desktop).",
-        "agent_desktop opens a virtual display with a watch-only preview. Explicit get_app_state asks per-window consent by default; admitted custom-drawn windows allow guarded opaque background input (OPAQUE_FOCUS_STOLE latches if focus is stolen); denied/expired windows stay read-only. No activate_app in desktop mode; stop when done (5m idle -> AGENT_DESKTOP_IDLE_STOPPED); pauses while locked.",
+        "Control macOS apps locally with OpenCU. Read get_app_state first; prefer element indexes; set includeScreenshot before coords, or includeOCR (+ ocrSinceSignature) on custom-drawn windows.",
+        "Actions return state; run_actions runs 1-16 steps in-process with target (MACRO_DRIFT), ocrTarget (OCR_AMBIGUOUS), guard (MACRO_GUARD_FAILED), and until; wait_for_change waits <=30s. Unconfirmed AX actions stop without replay; read get_app_state first.",
+        "Use paste for Unicode/multiline; verify results; input runs in background (activate_app only if foreground needed); avoid concurrent sessions per app.",
+        "STOPPED_BY_PERSON latches this connection: never reconnect/retry without permission (text-only reads stay allowed outside agent_desktop).",
+        "agent_desktop opens a virtual display + watch-only preview; explicit get_app_state asks per-window consent; admitted opaque windows allow guarded input (OPAQUE_FOCUS_STOLE latches on steal); denied/expired stay read-only. No activate_app in desktop mode; stop when done (5m idle -> AGENT_DESKTOP_IDLE_STOPPED); pauses while locked.",
     ].joined(separator: " ")
 
     // MARK: - JSON Type Helpers (distinguishing CFBoolean from NSNumber)
@@ -112,7 +112,7 @@ enum MCPProtocol {
     private static let primaryAppSchema: Arguments = [
         "type": "string",
         "minLength": 1,
-        "description": "App name, bundle ID, path, or pid:<pid>",
+        "description": "Name, bundle ID, path, or pid:<pid>",
     ]
     private static let elementIndexSchema: Arguments = [
         "type": "integer",
@@ -150,12 +150,20 @@ enum MCPProtocol {
             compactObjectSchema,
         ],
     ]
+    private static let compactOCRTargetSchema: Arguments = [
+        "anyOf": [
+            ["type": "string", "minLength": 1],
+            compactObjectSchema,
+        ],
+    ]
     private static let primaryStateOptionSchemas: Arguments = [
-        "scope": merged(rawScopeSchema, ["description": "Subtree root index"]),
+        "scope": merged(rawScopeSchema, ["description": "Subtree root"]),
         "disableDiff": ["type": "boolean"],
         "includeScreenshot": ["type": "boolean", "description": "1x <=1280px JPEG"],
-        "lossless": ["type": "boolean", "description": "Full-res PNG"],
-        "region": merged(regionSchema, ["description": "ROI crop (0-1 or points)"]),
+        "lossless": ["type": "boolean", "description": "PNG"],
+        "region": merged(regionSchema, ["description": "ROI (0-1 or pt)"]),
+        "includeOCR": ["type": "boolean", "description": "Vision OCR"],
+        "ocrSinceSignature": ["type": "string", "minLength": 1],
         "waitForText": ["type": "string", "minLength": 1],
         "waitTimeoutMs": ["type": "integer", "minimum": 0, "maximum": 15000],
     ]
@@ -164,7 +172,9 @@ enum MCPProtocol {
         "disableDiff": ["type": "boolean"],
         "includeScreenshot": ["type": "boolean"],
         "lossless": ["type": "boolean"],
-        "region": regionSchema,
+        "region": compactObjectSchema,
+        "includeOCR": ["type": "boolean"],
+        "ocrSinceSignature": ["type": "string", "minLength": 1],
         "waitForText": ["type": "string", "minLength": 1],
         "waitTimeoutMs": ["type": "integer", "minimum": 0, "maximum": 15000],
     ]
@@ -200,6 +210,9 @@ enum MCPProtocol {
         if targetCapableInBatch.contains(method) {
             props["target"] = compactObjectSchema
         }
+        if method != "wait" {
+            props["guard"] = compactObjectSchema
+        }
         props["until"] = compactObjectSchema
         return [
             "type": "object",
@@ -230,6 +243,7 @@ enum MCPProtocol {
             "element_index": elementIndexSchema,
             "x": ["type": "number"],
             "y": ["type": "number"],
+            "ocrTarget": compactOCRTargetSchema,
             "mouse_button": ["type": "string", "enum": mouseButtons],
             "click_count": ["type": "integer", "minimum": 1, "maximum": 3],
             "key": ["type": "string", "minLength": 1],
@@ -304,31 +318,33 @@ enum MCPProtocol {
             "disableDiff": ["type": "boolean"],
             "includeScreenshot": ["type": "boolean"],
             "lossless": ["type": "boolean"],
-            "region": regionSchema,
+            "region": compactObjectSchema,
+            "includeOCR": ["type": "boolean"],
+            "ocrSinceSignature": ["type": "string", "minLength": 1],
         ]
 
         return [
             toolEntry(
                 name: "get_app_state",
-                description: "Read app state (launches if needed). Set includeScreenshot: true for visuals/coordinates.",
+                description: "Read app state (launches if needed). Set includeScreenshot or includeOCR for visuals/text.",
                 inputSchema: objectSchema(properties: merged(["app": primaryAppSchema], primaryStateOptionSchemas), required: ["app"]),
                 readOnly: true
             ),
             toolEntry(
                 name: "click",
-                description: "Click element_index or screenshot (x,y). Coord clicks return a fresh screenshot; menu bar clicks list items without opening.",
+                description: "Click element_index, ocrTarget, or (x,y). Coords return screenshot; menu bar lists items.",
                 inputSchema: objectSchema(properties: merged(merged(["app": rawAppSchema], clickProps), ["scope": rawScopeSchema]), required: ["app"]),
                 readOnly: false
             ),
             toolEntry(
                 name: "drag",
-                description: "Drag in fresh screenshot and return state + new screenshot.",
+                description: "Drag in fresh screenshot; returns state + screenshot.",
                 inputSchema: objectSchema(properties: merged(merged(["app": rawAppSchema], dragProps), ["scope": rawScopeSchema]), required: ["app", "from_x", "from_y", "to_x", "to_y"]),
                 readOnly: false
             ),
             toolEntry(
                 name: "paste",
-                description: "Paste text/md/html into focused field; restores clipboard unless changed.",
+                description: "Paste text/md/html into focused field; restores clipboard.",
                 inputSchema: objectSchema(properties: merged(merged(["app": rawAppSchema], pasteProps), ["scope": rawScopeSchema]), required: ["app", "text", "format"]),
                 readOnly: false
             ),
@@ -346,7 +362,7 @@ enum MCPProtocol {
             ),
             toolEntry(
                 name: "scroll",
-                description: "Scroll element_index or screenshot (x,y); coord scrolls return a fresh screenshot.",
+                description: "Scroll element_index or (x,y); coords return screenshot.",
                 inputSchema: objectSchema(properties: merged(merged(["app": rawAppSchema], scrollProps), ["scope": rawScopeSchema]), required: ["app", "direction"]),
                 readOnly: false
             ),
@@ -358,19 +374,19 @@ enum MCPProtocol {
             ),
             toolEntry(
                 name: "select_text",
-                description: "Select text or place cursor beside it in an editable element.",
+                description: "Select text or place cursor in editable element.",
                 inputSchema: objectSchema(properties: merged(merged(["app": rawAppSchema], selectTextProps), ["scope": rawScopeSchema]), required: ["app", "element_index", "text"]),
                 readOnly: false
             ),
             toolEntry(
                 name: "perform_secondary_action",
-                description: "Perform an exposed AX action from the latest state.",
+                description: "Run exposed AX action from latest state.",
                 inputSchema: objectSchema(properties: merged(merged(["app": rawAppSchema], secondaryProps), ["scope": rawScopeSchema]), required: ["app", "element_index", "action"]),
                 readOnly: false
             ),
             toolEntry(
                 name: "run_actions",
-                description: "Run 1-16 actions in-process before one read. Supports wait, target {role?,title?,identifier?} (MACRO_DRIFT), and inline until waits. Coords must be first. Stops without replay.",
+                description: "Run 1-16 steps in-process before one read. Supports wait, target (MACRO_DRIFT), ocrTarget, guard (MACRO_GUARD_FAILED), until. Unguarded coords first.",
                 inputSchema: objectSchema(
                     properties: merged(merged(["app": rawAppSchema], [
                         "actions": [
@@ -386,7 +402,7 @@ enum MCPProtocol {
             ),
             toolEntry(
                 name: "wait_for_change",
-                description: "Bounded local wait (<=30s) via AXObserver, 100ms poll, and 160x120 luma FrameGate. Latches newDialog/textAppears; WINDOW_CHANGED on swap.",
+                description: "Bounded wait (<=30s) via AXObserver, 100ms poll, 160x120 FrameGate. Latches newDialog/textAppears; WINDOW_CHANGED on swap.",
                 inputSchema: objectSchema(properties: waitForChangeProps, required: ["app"]),
                 readOnly: true
             ),
@@ -404,7 +420,7 @@ enum MCPProtocol {
             ),
             toolEntry(
                 name: "agent_desktop",
-                description: "Start/stop/status virtual-display workspace (watch-only preview, 60s consent, 5m idle stop, person Stop latches).",
+                description: "Start/stop/status virtual display (watch-only preview, 60s consent, 5m idle stop, person Stop latches).",
                 inputSchema: objectSchema(properties: ["action": ["type": "string", "enum": desktopActions]], required: ["action"], additionalProperties: false),
                 readOnly: false
             ),
@@ -506,6 +522,8 @@ enum MCPProtocol {
         if let includeScreenshot = try optionalBool(dict, "includeScreenshot") { out["includeScreenshot"] = includeScreenshot }
         if let lossless = try optionalBool(dict, "lossless") { out["lossless"] = lossless }
         if let region = try validateRegion(dict["region"]) { out["region"] = region }
+        if let includeOCR = try optionalBool(dict, "includeOCR") { out["includeOCR"] = includeOCR }
+        if let ocrSince = try optionalString(dict, "ocrSinceSignature", minLength: 1) { out["ocrSinceSignature"] = ocrSince }
         if let waitForText = try optionalString(dict, "waitForText", minLength: 1) { out["waitForText"] = waitForText }
         if let waitTimeoutMs = try optionalInt(dict, "waitTimeoutMs", min: 0, max: 15000) { out["waitTimeoutMs"] = Int(waitTimeoutMs) }
     }
@@ -622,14 +640,19 @@ enum MCPProtocol {
         var allowed: Set<String> = ["method"]
         if inBatch {
             allowed.insert("until")
+            if method != "wait" { allowed.insert("guard") }
             if targetCapableInBatch.contains(method) { allowed.insert("target") }
         }
         switch method {
         case "click":
-            allowed.formUnion(["element_index", "x", "y", "mouse_button", "click_count", "key", "duration"])
+            allowed.formUnion(["element_index", "x", "y", "ocrTarget", "mouse_button", "click_count", "key", "duration"])
             if let idx = try optionalInt(dict, "element_index") { out["element_index"] = Int(idx) }
             if let x = try optionalNumber(dict, "x") { out["x"] = x }
             if let y = try optionalNumber(dict, "y") { out["y"] = y }
+            if let rawOCR = dict["ocrTarget"], !(rawOCR is NSNull) {
+                let parsed = try OCRTarget.parse(rawOCR, fieldName: "ocrTarget")
+                out["ocrTarget"] = (rawOCR is String) ? parsed.text : parsed.json
+            }
             if let mb = try optionalEnum(dict, "mouse_button", allowed: mouseButtons) { out["mouse_button"] = mb }
             if let cc = try optionalInt(dict, "click_count", min: 1, max: 3) { out["click_count"] = Int(cc) }
             if let key = try optionalString(dict, "key", minLength: 1, trim: true) { out["key"] = key }
@@ -696,6 +719,10 @@ enum MCPProtocol {
             if let rawTarget = dict["target"], !(rawTarget is NSNull) {
                 out["target"] = try validateSemanticTarget(rawTarget, fieldName: "target")
             }
+            if let rawGuard = dict["guard"], !(rawGuard is NSNull) {
+                _ = try StepGuard.parse(rawGuard, fieldName: "guard")
+                out["guard"] = rawGuard
+            }
             if let rawUntil = dict["until"], !(rawUntil is NSNull) {
                 guard let untilDict = rawUntil as? Arguments else {
                     throw OpenCUError("INVALID_ARGUMENT", "Invalid arguments: until must be a wait condition object")
@@ -709,8 +736,11 @@ enum MCPProtocol {
     static func normalizeAction(_ action: Arguments) -> Arguments {
         var normalized = action
         let method = normalized["method"] as? String ?? ""
+        let hasNamedTarget = normalized["element_index"] != nil
+            || normalized["target"] != nil
+            || (method == "click" && normalized["ocrTarget"] != nil)
         if (method == "click" || method == "scroll"),
-           (normalized["element_index"] != nil || normalized["target"] != nil),
+           hasNamedTarget,
            asFiniteNumber(normalized["x"]) == 0,
            asFiniteNumber(normalized["y"]) == 0 {
             normalized.removeValue(forKey: "x")
@@ -718,7 +748,8 @@ enum MCPProtocol {
         }
         if (method == "click" || method == "scroll"),
            let idx = asSafeInt(normalized["element_index"]), idx < 1,
-           ((normalized["x"] != nil && normalized["y"] != nil) || normalized["target"] != nil) {
+           ((normalized["x"] != nil && normalized["y"] != nil) || normalized["target"] != nil
+            || (method == "click" && normalized["ocrTarget"] != nil)) {
             normalized.removeValue(forKey: "element_index")
         }
         if method == "click", let key = normalized["key"] as? String,
@@ -731,6 +762,7 @@ enum MCPProtocol {
     static func checkTarget(_ action: Arguments) throws {
         let method = action["method"] as? String ?? ""
         let hasSemantic = action["target"] != nil
+        let hasOCR = method == "click" && action["ocrTarget"] != nil
         if ["set_value", "select_text", "perform_secondary_action"].contains(method) {
             if hasSemantic, let idx = action["element_index"] {
                 throw OpenCUError("INVALID_ARGUMENT",
@@ -744,6 +776,10 @@ enum MCPProtocol {
         }
         guard method == "click" || method == "scroll" else { return }
         let hasPoint = action["x"] != nil || action["y"] != nil
+        if hasSemantic && hasOCR {
+            throw OpenCUError("INVALID_ARGUMENT",
+                "Received semantic target together with ocrTarget. Provide either target or ocrTarget, not both. No actions were sent.")
+        }
         if hasSemantic, let idx = action["element_index"] {
             throw OpenCUError("INVALID_ARGUMENT",
                 "Received semantic target together with element_index \(idx). Provide either element_index or target, not both. No actions were sent.")
@@ -754,13 +790,23 @@ enum MCPProtocol {
             throw OpenCUError("INVALID_ARGUMENT",
                 "Received semantic target together with x=\(xDesc), y=\(yDesc). To use semantic matching, omit x and y. No actions were sent.")
         }
+        if hasOCR, let idx = action["element_index"] {
+            throw OpenCUError("INVALID_ARGUMENT",
+                "Received ocrTarget together with element_index \(idx). Provide either element_index or ocrTarget, not both. No actions were sent.")
+        }
+        if hasOCR && hasPoint {
+            let xDesc = action["x"].map { "\($0)" } ?? "undefined"
+            let yDesc = action["y"].map { "\($0)" } ?? "undefined"
+            throw OpenCUError("INVALID_ARGUMENT",
+                "Received ocrTarget together with x=\(xDesc), y=\(yDesc). To use OCR targeting, omit x and y. No actions were sent.")
+        }
         if let idx = action["element_index"], hasPoint {
             let xDesc = action["x"].map { "\($0)" } ?? "undefined"
             let yDesc = action["y"].map { "\($0)" } ?? "undefined"
             throw OpenCUError("INVALID_ARGUMENT",
                 "Received element_index \(idx) together with x=\(xDesc), y=\(yDesc). To use the element, omit x and y; to use screenshot coordinates, omit element_index. No actions were sent.")
         }
-        if !hasSemantic && action["element_index"] == nil && (action["x"] == nil || action["y"] == nil) {
+        if !hasSemantic && !hasOCR && action["element_index"] == nil && (action["x"] == nil || action["y"] == nil) {
             throw OpenCUError("INVALID_ARGUMENT",
                 "Provide element_index or both x and y from the latest app state. No actions were sent.")
         }
@@ -791,6 +837,8 @@ enum MCPProtocol {
             if let includeScreenshot = try optionalBool(arguments, "includeScreenshot") { out["includeScreenshot"] = includeScreenshot }
             if let lossless = try optionalBool(arguments, "lossless") { out["lossless"] = lossless }
             if let region = try validateRegion(arguments["region"]) { out["region"] = region }
+            if let includeOCR = try optionalBool(arguments, "includeOCR") { out["includeOCR"] = includeOCR }
+            if let ocrSince = try optionalString(arguments, "ocrSinceSignature", minLength: 1) { out["ocrSinceSignature"] = ocrSince }
             return out
         case "run_actions":
             var out: Arguments = ["app": try requireString(arguments, "app", minLength: 1)]

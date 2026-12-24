@@ -29,3 +29,16 @@ test('a zero or negative element index next to coordinates is treated as a place
   assert.deepEqual(normalizeArguments('click', { app: 'A', element_index: 0, x: 654, y: 51 }), { app: 'A', x: 654, y: 51 });
   assert.deepEqual(normalizeArguments('click', { app: 'A', element_index: -1, x: 654, y: 51 }), { app: 'A', x: 654, y: 51 });
 });
+
+test('ocrTarget strips placeholder coordinates/indexes and rejects mixed targets', () => {
+  assert.deepEqual(
+    normalizeArguments('click', { app: 'A', ocrTarget: { text: '发送', match: 'exact' }, x: 0, y: 0, element_index: 0 }),
+    { app: 'A', ocrTarget: { text: '发送', match: 'exact' } },
+  );
+  assert.throws(() => normalizeArguments('click', { app: 'A', ocrTarget: '发送', element_index: 2 }), /not both/);
+  assert.throws(() => normalizeArguments('click', { app: 'A', ocrTarget: '发送', x: 10, y: 20 }), /omit x and y/);
+  assert.throws(() => normalizeArguments('run_actions', {
+    app: 'A',
+    actions: [{ method: 'click', target: { title: 'Send' }, ocrTarget: 'Send' }],
+  }), /not both/);
+});

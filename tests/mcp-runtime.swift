@@ -154,6 +154,32 @@ struct MCPRuntimeTests {
             _ = try MCPProtocol.validateAndNormalize(tool: "click", arguments: ["app": "Fixture", "element_index": 2, "x": 10, "y": 0])
             expect(false, "conflicting index + coords must fail")
         } catch let err as OpenCUError { expect(err.code == "INVALID_ARGUMENT", "conflict code") } catch { expect(false, "unexpected") }
+        let normalizedOCRClick = try! MCPProtocol.validateAndNormalize(tool: "click", arguments: [
+            "app": "Fixture", "ocrTarget": ["text": "Send", "match": "exact"], "x": 0, "y": 0, "element_index": 0,
+        ])
+        expect(normalizedOCRClick["x"] == nil && normalizedOCRClick["element_index"] == nil && normalizedOCRClick["ocrTarget"] != nil,
+               "placeholder coords/index stripped next to ocrTarget")
+        let normalizedGuardedBatch = try! MCPProtocol.validateAndNormalize(tool: "run_actions", arguments: [
+            "app": "Fixture",
+            "includeOCR": true,
+            "ocrSinceSignature": "ocr1:0000000000000000",
+            "actions": [
+                ["method": "click", "x": 10, "y": 10],
+                ["method": "click", "x": 20, "y": 20, "guard": ["ocrContains": "Ready"]],
+            ],
+        ])
+        expect(normalizedGuardedBatch["includeOCR"] as? Bool == true && normalizedGuardedBatch["ocrSinceSignature"] as? String == "ocr1:0000000000000000",
+               "run_actions accepts includeOCR, ocrSinceSignature and step guard")
+        do {
+            _ = try MCPProtocol.validateAndNormalize(tool: "run_actions", arguments: [
+                "app": "Fixture", "actions": [["method": "click", "x": 10, "y": 10, "guard": Arguments()]],
+            ])
+            expect(false, "empty guard must fail validation")
+        } catch let err as OpenCUError { expect(err.code == "INVALID_ARGUMENT", "empty guard rejected") } catch { expect(false, "unexpected") }
+        do {
+            _ = try MCPProtocol.validateAndNormalize(tool: "click", arguments: ["app": "Fixture", "ocrTarget": "OK", "x": 10, "y": 20])
+            expect(false, "ocrTarget + coords must fail")
+        } catch let err as OpenCUError { expect(err.code == "INVALID_ARGUMENT", "ocrTarget + coords conflict") } catch { expect(false, "unexpected") }
         do {
             _ = try MCPProtocol.validateAndNormalize(tool: "agent_desktop", arguments: ["action": "start", "extra": true])
             expect(false, "strict agent_desktop must reject extra key")
@@ -169,11 +195,23 @@ struct MCPRuntimeTests {
         expect(CoordinateState.imageSize(sof0, mimeType: "image/png") == nil, "MIME mismatch fails closed")
 
         var coords = CoordinateState()
-        // Semantic target action never requires a screenshot
+        // Semantic target and ocrTarget actions never require a screenshot
         try! coords.before(method: "run_actions", args: [
             "app": "Fixture",
-            "actions": [["method": "press_key", "key": "Tab"], ["method": "click", "target": ["title": "OK"]]],
+            "actions": [
+                ["method": "press_key", "key": "Tab"],
+                ["method": "click", "target": ["title": "OK"]],
+                ["method": "click", "ocrTarget": "Send"],
+            ],
         ])
+        // Guarded index > 0 coordinate action still requires a fresh pre-batch screenshot
+        do {
+            try coords.before(method: "run_actions", args: [
+                "app": "Fixture",
+                "actions": [["method": "press_key", "key": "Tab"], ["method": "click", "x": 10.0, "y": 10.0, "guard": ["ocrContains": "OK"]]],
+            ])
+            expect(false, "guarded coords without fresh screenshot must fail")
+        } catch let err as OpenCUError { expect(err.code == "SCREENSHOT_REQUIRED", "guarded coords without screenshot code") } catch { expect(false, "unexpected") }
         do {
             try coords.before(method: "click", args: ["app": "Fixture", "x": 10.0, "y": 10.0])
             expect(false, "missing screenshot must fail")
@@ -201,12 +239,26 @@ struct MCPRuntimeTests {
             meta: ["opencu/app": ["id": "dev.opencu.fixture"]]
         ))
         expect(obs.content.count == 3 && (obs.content[2]["text"] as? String)?.contains("200 x 150") == true, "coordinate guidance appended")
+        // Blind index > 0 coordinates still rejected; guarded index > 0 coordinates allowed with fresh screenshot
+        do {
+            try coords.before(method: "run_actions", args: [
+                "app": "Fixture",
+                "actions": [["method": "press_key", "key": "Tab"], ["method": "click", "x": 10.0, "y": 10.0]],
+            ])
+            expect(false, "blind later coords must still fail")
+        } catch let err as OpenCUError { expect(err.code == "SCREENSHOT_REQUIRED", "blind later coords code") } catch { expect(false, "unexpected") }
         do {
             try coords.before(method: "click", args: ["app": "Fixture", "x": 200.0, "y": 10.0])
             expect(false, "out-of-bounds must fail")
         } catch let err as OpenCUError { expect(err.code == "INVALID_ARGUMENT", "out-of-bounds code") } catch { expect(false, "unexpected") }
-        // Still valid after out-of-bounds refusal!
-        try! coords.before(method: "click", args: ["app": "dev.opencu.fixture", "x": 199.0, "y": 149.0])
+        // Guarded index > 0 coords accepted and bounded against fresh 200x150 snapshot!
+        try! coords.before(method: "run_actions", args: [
+            "app": "dev.opencu.fixture",
+            "actions": [
+                ["method": "click", "x": 10.0, "y": 10.0],
+                ["method": "click", "x": 199.0, "y": 149.0, "guard": ["ocrContains": "Go"]],
+            ],
+        ])
         // Now consumed by action!
         do {
             try coords.before(method: "click", args: ["app": "Fixture", "x": 10.0, "y": 10.0])

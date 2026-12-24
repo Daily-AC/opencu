@@ -2,6 +2,88 @@ import AppKit
 import ApplicationServices
 import Darwin
 
+/// Ordered full-UTI snapshot of every `NSPasteboardItem` on a pasteboard, used to preserve
+/// plain text, RTF, HTML, PNG/TIFF images, and custom binary representations across background `paste`.
+struct ClipboardSnapshot: Equatable {
+    struct Representation: Equatable {
+        let type: NSPasteboard.PasteboardType
+        let data: Data
+    }
+
+    struct Item: Equatable {
+        let representations: [Representation]
+    }
+
+    let initialChangeCount: Int
+    let items: [Item]
+}
+
+/// Atomic full-UTI backup & `changeCount`-guarded concurrent restore for `NSPasteboard`.
+/// Tested directly against isolated `NSPasteboard.withUniqueName()` instances without touching the user's clipboard.
+enum ClipboardTransaction {
+    static func capture(from pasteboard: NSPasteboard) throws -> ClipboardSnapshot {
+        let initialChangeCount = pasteboard.changeCount
+        var saved: [ClipboardSnapshot.Item] = []
+        for item in pasteboard.pasteboardItems ?? [] {
+            let types = item.types
+            var reps: [ClipboardSnapshot.Representation] = []
+            reps.reserveCapacity(types.count)
+            for type in types {
+                if let data = item.data(forType: type) {
+                    reps.append(.init(type: type, data: Data(data)))
+                } else if let str = item.string(forType: type) {
+                    reps.append(.init(type: type, data: Data(str.utf8)))
+                } else if let plist = item.propertyList(forType: type),
+                          let encoded = try? PropertyListSerialization.data(fromPropertyList: plist, format: .binary, options: 0) {
+                    reps.append(.init(type: type, data: encoded))
+                }
+            }
+            if !types.isEmpty && reps.isEmpty {
+                throw OpenCUError("CLIPBOARD_UNAVAILABLE", "An existing clipboard item could not be preserved; the clipboard was not changed")
+            }
+            saved.append(.init(representations: reps))
+        }
+        guard pasteboard.changeCount == initialChangeCount else {
+            throw OpenCUError("CLIPBOARD_CHANGED", "The clipboard changed while it was being preserved; paste was not sent")
+        }
+        return ClipboardSnapshot(initialChangeCount: initialChangeCount, items: saved)
+    }
+
+    /// Writes temporary pasteboard items atomically and returns the resulting `changeCount`.
+    static func writeTemporary(_ items: [NSPasteboardItem], to pasteboard: NSPasteboard) throws -> Int {
+        pasteboard.clearContents()
+        let written = pasteboard.writeObjects(items)
+        let ownedChangeCount = pasteboard.changeCount
+        guard written else {
+            throw OpenCUError("CLIPBOARD_WRITE_FAILED", "Could not write the paste text")
+        }
+        return ownedChangeCount
+    }
+
+    /// Restores the saved full-UTI snapshot ONLY when `pasteboard.changeCount == ownedChangeCount`.
+    /// If the user or another app concurrently copied something new, leaves their clipboard untouched.
+    @discardableResult
+    static func restoreIfUnchanged(
+        _ snapshot: ClipboardSnapshot,
+        ownedChangeCount: Int,
+        to pasteboard: NSPasteboard
+    ) -> Bool {
+        guard pasteboard.changeCount == ownedChangeCount else { return false }
+        pasteboard.clearContents()
+        if !snapshot.items.isEmpty {
+            let restored = snapshot.items.map { savedItem -> NSPasteboardItem in
+                let restoredItem = NSPasteboardItem()
+                for rep in savedItem.representations {
+                    restoredItem.setData(rep.data, forType: rep.type)
+                }
+                return restoredItem
+            }
+            _ = pasteboard.writeObjects(restored)
+        }
+        return true
+    }
+}
+
 @MainActor
 final class InputController {
     var hub: AgentHub?
@@ -17,8 +99,20 @@ final class InputController {
         opaqueFocusLatch.isLatched(pid: pid)
     }
 
+    func opaqueFocusLatchRecord(pid: pid_t) -> OpaqueFocusStealRecord? {
+        opaqueFocusLatch.latchRecord(pid: pid)
+    }
+
+    var allOpaqueFocusLatchRecords: [OpaqueFocusStealRecord] {
+        opaqueFocusLatch.allLatchRecords
+    }
+
     func cancelOpaqueFocusWatch() {
         opaqueFocusLatch.cancelWatching()
+    }
+
+    func resetOpaqueFocusLatch() {
+        opaqueFocusLatch.resetSession()
     }
 
     private func handleOpaqueFocusTrip() {
@@ -76,19 +170,27 @@ final class InputController {
         }
     }
 
-    func perform(method: String, args: Arguments, snapshot: WindowSnapshot) async throws -> MenuEffect {
+    func perform(
+        method: String,
+        args: Arguments,
+        snapshot: WindowSnapshot,
+        resolvedScreenPoint: CGPoint? = nil,
+        actionDescriptionOverride: String? = nil
+    ) async throws -> MenuEffect {
         lastActionWasSynchronous = false
         try requireAccessibility()
         try Task.checkCancellation()
         try validate(snapshot)
         switch method {
-        case "click": return try await click(args, snapshot)
+        case "click": return try await click(args, snapshot, resolvedScreenPoint: resolvedScreenPoint, actionDescriptionOverride: actionDescriptionOverride)
         case "drag": try await drag(args, snapshot)
         case "press_key":
             try validateKeyboardDelivery(snapshot)
-            let chord = try OpenCUKeyChord.parse(requiredString(args, "key", allowEmpty: true))
+            let rawKey = try requiredString(args, "key", allowEmpty: true)
+            let chord = try OpenCUKeyChord.parse(rawKey)
             let holdDuration = try duration(args)
-            try await opaqueFocusLatch.guardOpaqueAction(snapshot: snapshot, onTrip: { self.handleOpaqueFocusTrip() }) {
+            let desc = actionDescriptionOverride ?? "press_key(\(rawKey))"
+            try await opaqueFocusLatch.guardOpaqueAction(snapshot: snapshot, actionDescription: desc, onTrip: { self.handleOpaqueFocusTrip() }) {
                 try await self.prepareFocus(snapshot)
                 try await self.send(chord, duration: holdDuration, snapshot: snapshot)
             }
@@ -97,7 +199,7 @@ final class InputController {
             try requireTextWindow(snapshot)
             try validateKeyboardDelivery(snapshot)
             let text = try requiredString(args, "text", allowEmpty: true)
-            try await opaqueFocusLatch.guardOpaqueAction(snapshot: snapshot, onTrip: { self.handleOpaqueFocusTrip() }) {
+            try await opaqueFocusLatch.guardOpaqueAction(snapshot: snapshot, actionDescription: actionDescriptionOverride ?? "type_text", onTrip: { self.handleOpaqueFocusTrip() }) {
                 try await self.prepareFocus(snapshot)
                 try await self.typeText(text, snapshot)
             }
@@ -105,7 +207,8 @@ final class InputController {
         case "paste":
             try requireTextWindow(snapshot)
             try validateKeyboardDelivery(snapshot)
-            try await opaqueFocusLatch.guardOpaqueAction(snapshot: snapshot, settleNanoseconds: 40_000_000, onTrip: { self.handleOpaqueFocusTrip() }) {
+            let fmt = (args["format"] as? String) ?? "text"
+            try await opaqueFocusLatch.guardOpaqueAction(snapshot: snapshot, actionDescription: actionDescriptionOverride ?? "paste(\(fmt))", settleNanoseconds: 40_000_000, onTrip: { self.handleOpaqueFocusTrip() }) {
                 try await self.prepareFocus(snapshot)
                 try await self.paste(args, snapshot)
             }
@@ -189,11 +292,12 @@ final class InputController {
         isFrontmost: Bool,
         unsupportedWindow: Bool,
         agentDesktopAdmitted: Bool = false,
-        focusStealLatched: Bool = false
+        focusStealLatched: Bool = false,
+        focusStealRecord: OpaqueFocusStealRecord? = nil
     ) throws {
         guard !isFrontmost && unsupportedWindow else { return }
         if focusStealLatched {
-            throw OpaqueFocusStealState.latchedError(alreadyLatched: true)
+            throw OpaqueFocusStealState.latchedError(alreadyLatched: true, record: focusStealRecord)
         }
         if !agentDesktopAdmitted {
             throw OpenCUError("BACKGROUND_INPUT_UNSUPPORTED", "This window exposes only title-bar decorations. The engine cannot verify where background pointer or keyboard input lands. Use activate_app explicitly, then read the app state before input. No input was sent.")
@@ -208,7 +312,8 @@ final class InputController {
         try Self.requireBackgroundDelivery(isFrontmost: false,
                                             unsupportedWindow: snapshot.isOpaque,
                                             agentDesktopAdmitted: snapshot.agentDesktopAdmitted,
-                                            focusStealLatched: opaqueFocusLatch.isLatched(pid: snapshot.app.pid))
+                                            focusStealLatched: opaqueFocusLatch.isLatched(pid: snapshot.app.pid),
+                                            focusStealRecord: opaqueFocusLatch.latchRecord(pid: snapshot.app.pid))
     }
 
     // On macOS 26 a remote file panel's AX proxy can report the host PID. The
@@ -457,8 +562,25 @@ final class InputController {
         }
     }
 
-    private func click(_ args: Arguments, _ snapshot: WindowSnapshot) async throws -> MenuEffect {
-        let (element, coordinate) = try target(args, snapshot)
+    private func click(
+        _ args: Arguments,
+        _ snapshot: WindowSnapshot,
+        resolvedScreenPoint: CGPoint? = nil,
+        actionDescriptionOverride: String? = nil
+    ) async throws -> MenuEffect {
+        let element: AXUIElement?
+        let coordinate: CGPoint?
+        let usesScreenshotCoords: Bool
+        if let resolvedScreenPoint {
+            element = nil
+            coordinate = resolvedScreenPoint
+            usesScreenshotCoords = false
+        } else {
+            let resolved = try target(args, snapshot)
+            element = resolved.0
+            coordinate = resolved.1
+            usesScreenshotCoords = coordinate != nil
+        }
         let button = try mouseButton(args)
         let hold = args["duration"] == nil ? 0.04 : try duration(args)
         let count = args["click_count"] == nil ? 1 : try finiteNumber(args, "click_count")
@@ -506,7 +628,17 @@ final class InputController {
         try validatePointerDelivery(snapshot, from: location, to: location, coordinateInput: coordinate != nil)
         try validateBackgroundDelivery(snapshot)
         let window = try mouseWindow(snapshot)
-        try await opaqueFocusLatch.guardOpaqueAction(snapshot: snapshot, onTrip: { self.handleOpaqueFocusTrip() }) {
+        let actionDesc: String = {
+            if let actionDescriptionOverride { return actionDescriptionOverride }
+            if let x = args["x"] as? NSNumber, let y = args["y"] as? NSNumber {
+                return "click(\(Int(x.doubleValue.rounded())),\(Int(y.doubleValue.rounded())))"
+            }
+            if let idx = args["element_index"] as? NSNumber {
+                return "click(element \(idx.intValue))"
+            }
+            return "click"
+        }()
+        try await opaqueFocusLatch.guardOpaqueAction(snapshot: snapshot, actionDescription: actionDesc, onTrip: { self.handleOpaqueFocusTrip() }) {
             try await self.preparePointerFocus(snapshot, from: location, to: location, coordinateInput: coordinate != nil)
             let source = try self.eventSource()
             let held = try self.holdChord(chord, source: source, pid: snapshot.app.pid)
@@ -514,7 +646,7 @@ final class InputController {
             for number in 1...Int(count) {
                 try Task.checkCancellation()
                 try self.validate(snapshot)
-                if coordinate != nil { _ = try self.point(args, snapshot) }
+                if usesScreenshotCoords { _ = try self.point(args, snapshot) }
                 let down = try self.mouseEvent(button == .left ? .leftMouseDown : button == .right ? .rightMouseDown : .otherMouseDown,
                                                at: location, button: button, source: source, window: window, flags: held.flags)
                 let up = try self.mouseEvent(button == .left ? .leftMouseUp : button == .right ? .rightMouseUp : .otherMouseUp,
@@ -611,7 +743,7 @@ final class InputController {
         try validatePointerDelivery(snapshot, from: start, to: end, coordinateInput: true)
         try validateBackgroundDelivery(snapshot)
         let window = try mouseWindow(snapshot)
-        try await opaqueFocusLatch.guardOpaqueAction(snapshot: snapshot, onTrip: { self.handleOpaqueFocusTrip() }) {
+        try await opaqueFocusLatch.guardOpaqueAction(snapshot: snapshot, actionDescription: "drag", onTrip: { self.handleOpaqueFocusTrip() }) {
             try await self.preparePointerFocus(snapshot, from: start, to: end, coordinateInput: true)
             let source = try self.eventSource()
             let down = try self.mouseEvent(.leftMouseDown, at: start, button: .left, source: source, window: window)
@@ -696,7 +828,7 @@ final class InputController {
         try validatePointerDelivery(snapshot, from: location, to: location, coordinateInput: coordinate != nil)
         try validateBackgroundDelivery(snapshot)
         let window = try mouseWindow(snapshot)
-        try await opaqueFocusLatch.guardOpaqueAction(snapshot: snapshot, onTrip: { self.handleOpaqueFocusTrip() }) {
+        try await opaqueFocusLatch.guardOpaqueAction(snapshot: snapshot, actionDescription: "scroll(\(direction))", onTrip: { self.handleOpaqueFocusTrip() }) {
             try await self.preparePointerFocus(snapshot, from: location, to: location, coordinateInput: coordinate != nil)
             let source = try self.eventSource()
             guard let wheel = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2,
@@ -841,39 +973,18 @@ final class InputController {
         )
         defer { clipboardLease.release() }
         let clipboard = NSPasteboard.general
-        let initialChangeCount = clipboard.changeCount
-        var saved: [[NSPasteboard.PasteboardType: Data]] = []
-        for item in clipboard.pasteboardItems ?? [] {
-            var contents: [NSPasteboard.PasteboardType: Data] = [:]
-            for type in item.types {
-                guard let data = item.data(forType: type) else {
-                    throw OpenCUError("CLIPBOARD_UNAVAILABLE", "An existing clipboard item could not be preserved; the clipboard was not changed")
-                }
-                contents[type] = data
-            }
-            saved.append(contents)
-        }
-        guard clipboard.changeCount == initialChangeCount else {
-            throw OpenCUError("CLIPBOARD_CHANGED", "The clipboard changed while it was being preserved; paste was not sent")
-        }
+        let savedSnapshot = try ClipboardTransaction.capture(from: clipboard)
         try Task.checkCancellation()
         try validateKeyboardDelivery(snapshot)
-        clipboard.clearContents()
-        var ownedChangeCount = clipboard.changeCount
+        var ownedChangeCount: Int?
         defer {
             // Other applications own any later clipboard change. Never replace it.
-            if clipboard.changeCount == ownedChangeCount {
-                clipboard.clearContents()
-                if !saved.isEmpty {
-                    let restored = saved.map { values -> NSPasteboardItem in
-                        let restored = NSPasteboardItem()
-                        for (type, data) in values { restored.setData(data, forType: type) }
-                        return restored
-                    }
-                    clipboard.writeObjects(restored)
-                }
+            if let ownedChangeCount {
+                ClipboardTransaction.restoreIfUnchanged(savedSnapshot, ownedChangeCount: ownedChangeCount, to: clipboard)
             }
         }
+        clipboard.clearContents()
+        ownedChangeCount = clipboard.changeCount
         let written = clipboard.writeObjects([item])
         ownedChangeCount = clipboard.changeCount
         guard written else { throw OpenCUError("CLIPBOARD_WRITE_FAILED", "Could not write the paste text") }

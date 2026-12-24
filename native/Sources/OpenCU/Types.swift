@@ -94,10 +94,12 @@ struct Observation {
     let screenshot: [String: Any]?
     let snapshot: WindowSnapshot
     var scopeRoot: String? = nil
+    var ocr: [String: Any]? = nil
     var json: [String: Any] {
         var value: [String: Any] = ["text": text, "app": snapshot.app.json]
         if let screenshot { value["screenshot"] = screenshot }
         if let scopeRoot { value["scopeRoot"] = scopeRoot }
+        if let ocr { value["ocr"] = ocr }
         return value
     }
 }

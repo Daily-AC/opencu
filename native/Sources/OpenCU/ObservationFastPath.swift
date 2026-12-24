@@ -155,6 +155,31 @@ struct CaptureOptions: Equatable {
     }
 }
 
+struct OCROptions: Equatable {
+    var includeOCR: Bool = false
+    var sinceSignature: String? = nil
+
+    var requested: Bool { includeOCR || sinceSignature != nil }
+
+    static func parse(_ args: Arguments) throws -> OCROptions {
+        var includeOCR = false
+        if let raw = args["includeOCR"], !(raw is NSNull) {
+            guard let number = raw as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else {
+                throw OpenCUError("INVALID_ARGUMENT", "includeOCR must be a boolean")
+            }
+            includeOCR = number.boolValue
+        }
+        var since: String? = nil
+        if let raw = args["ocrSinceSignature"], !(raw is NSNull) {
+            guard let str = raw as? String, !str.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw OpenCUError("INVALID_ARGUMENT", "ocrSinceSignature must be a nonempty string")
+            }
+            since = str.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return OCROptions(includeOCR: includeOCR, sinceSignature: since)
+    }
+}
+
 enum ScreenshotGeometry {
     static let maxDefaultEdge: Int = 1280
     static let defaultJpegQuality: CGFloat = 0.80

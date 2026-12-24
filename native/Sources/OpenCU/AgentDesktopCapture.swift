@@ -18,7 +18,52 @@ final class AgentDesktopCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     private var policy = AgentDesktopCapturePolicy()
     private var configuration: SCStreamConfiguration?
     private var nativeSize = (width: 0, height: 0)
-    /// The preview's on-screen pixel size; the stream follows it (full screen gets full resolution).
+    private final class SharedStreamState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var displayID: CGDirectDisplayID = 0
+        private var displayBounds: CGRect = .zero
+        private var previewFitSize = CGSize(width: 960, height: CGFloat.greatestFiniteMagnitude)
+        private var subscribers: [UUID: @Sendable (UInt64) -> Void] = [:]
+
+        func configure(displayID: CGDirectDisplayID, displayBounds: CGRect, fitSize: CGSize) {
+            lock.withLock {
+                self.displayID = displayID
+                self.displayBounds = displayBounds
+                self.previewFitSize = fitSize
+            }
+        }
+
+        func setFitSize(_ size: CGSize) {
+            lock.withLock { self.previewFitSize = size }
+        }
+
+        func subscribe(_ listener: @escaping @Sendable (UInt64) -> Void) -> UUID {
+            let id = UUID()
+            lock.withLock { subscribers[id] = listener }
+            return id
+        }
+
+        func unsubscribe(_ id: UUID) {
+            lock.withLock { _ = subscribers.removeValue(forKey: id) }
+        }
+
+        func clear() {
+            lock.withLock {
+                displayID = 0
+                displayBounds = .zero
+                subscribers.removeAll()
+            }
+        }
+
+        func snapshot() -> (displayID: CGDirectDisplayID, displayBounds: CGRect, fitSize: CGSize, subscribers: [@Sendable (UInt64) -> Void]) {
+            lock.withLock { (displayID, displayBounds, previewFitSize, Array(subscribers.values)) }
+        }
+    }
+
+    /// Bounded 1x crisp hot-frame ring buffer shared with FrameGate, Vision OCR and 1x screenshots.
+    let hotFrames = HotFrameRingBuffer(capacity: 3)
+    private let shared = SharedStreamState()
+    /// The preview's on-screen pixel size; preview frames scale to it while the hot buffer stays crisp 1x.
     private(set) var fitSize = CGSize(width: 960, height: CGFloat.greatestFiniteMagnitude)
 
     /// SCK callbacks may outlive cancellation. Waiting is bounded and never keeps
@@ -45,9 +90,33 @@ final class AgentDesktopCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     var mayDisplayFrame: (() -> Bool)?
     private let queue = DispatchQueue(label: "dev.opencu.agent-desktop.preview")
 
-    func start(displayID: CGDirectDisplayID) async throws {
+    func subscribeHotFrames(_ listener: @escaping @Sendable (UInt64) -> Void) -> UUID {
+        shared.subscribe(listener)
+    }
+
+    func unsubscribeHotFrames(_ id: UUID) {
+        shared.unsubscribe(id)
+    }
+
+    var hotBufferSummary: Arguments {
+        let s = hotFrames.stats
+        var out: Arguments = [
+            "bufferedFrames": s.count,
+            "capacity": s.capacity,
+            "latestSequence": s.latestSequence,
+            "totalFramesReceived": s.totalFramesReceived,
+        ]
+        if let w = s.latestWidth, let h = s.latestHeight {
+            out["width"] = w
+            out["height"] = h
+        }
+        return out
+    }
+
+    func start(displayID: CGDirectDisplayID, displayBounds: CGRect? = nil) async throws {
         try EngineResponsibility.requireCapture()
         frames = 0; stopping = false; policy.begin()
+        hotFrames.clear()
         let content: SCShareableContent = try await bounded { complete in
             SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: false) { content, error in
                 if let error { complete(.failure(error)) }
@@ -60,15 +129,22 @@ final class AgentDesktopCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         guard let display = content.displays.first(where: { $0.displayID == displayID }) else {
             throw OpenCUError("AGENT_DESKTOP_UNAVAILABLE", "The owned virtual display is not available for preview capture.")
         }
+        let resolvedBounds = displayBounds ?? CGDisplayBounds(displayID)
+        shared.configure(displayID: displayID, displayBounds: resolvedBounds, fitSize: fitSize)
         let filter = SCContentFilter(display: display, excludingWindows: [])
         let configuration = SCStreamConfiguration()
         let scale = NSScreen.screens.first { ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? UInt32) == displayID }?.backingScaleFactor ?? 1
         nativeSize = (Int(Double(display.width) * scale), Int(Double(display.height) * scale))
-        let size = AgentDesktopCapturePolicy.previewSize(width: nativeSize.width, height: nativeSize.height, fit: fitSize)
+        let size = AgentDesktopCapturePolicy.hotBufferSize(
+            logicalWidth: display.width,
+            logicalHeight: display.height,
+            nativeWidth: nativeSize.width,
+            nativeHeight: nativeSize.height
+        )
         configuration.width = size.width
         configuration.height = size.height
         configuration.pixelFormat = kCVPixelFormatType_32BGRA
-        configuration.minimumFrameInterval = CMTime(value: 1, timescale: 10)
+        configuration.minimumFrameInterval = CMTime(value: 1, timescale: 20)
         configuration.queueDepth = 3
         configuration.capturesAudio = false
         configuration.showsCursor = false
@@ -105,15 +181,12 @@ final class AgentDesktopCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     func fit(_ pixels: CGSize) {
         guard pixels.width >= 1, pixels.height >= 1 else { return }
         fitSize = pixels
-        guard running, let stream, let configuration, nativeSize.width > 0 else { return }
-        let size = AgentDesktopCapturePolicy.previewSize(width: nativeSize.width, height: nativeSize.height, fit: pixels)
-        // Ignore small changes; each reconfiguration reallocates the stream's buffers.
-        guard abs(size.width - configuration.width) * 10 > configuration.width else { return }
-        configuration.width = size.width; configuration.height = size.height
-        stream.updateConfiguration(configuration) { _ in }
+        shared.setFitSize(pixels)
     }
     func stop() async -> String? {
         generation += 1; running = false; stopping = true
+        hotFrames.clear()
+        shared.clear()
         guard let old = stream else { return nil }
         let needsStop = policy.requestStop()
         stream = nil
@@ -140,9 +213,14 @@ final class AgentDesktopCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     nonisolated func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type == .screen, sampleBuffer.isValid,
               let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
-              let status = attachments.first?[.status] as? Int, status == SCFrameStatus.complete.rawValue,
+              let status = attachments.first?[.status] as? Int else { return }
+        if status == SCFrameStatus.idle.rawValue {
+            hotFrames.noteIdleConfirmed(at: ProcessInfo.processInfo.systemUptime)
+            return
+        }
+        guard status == SCFrameStatus.complete.rawValue,
               let buffer = sampleBuffer.imageBuffer else { return }
-        // SCK already produces preview-size BGRA frames; copy only that small buffer.
+        // Copy the 1x crisp BGRA buffer so CVPixelBuffer returns to SCK's pool immediately.
         CVPixelBufferLockBaseAddress(buffer, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
         guard let base = CVPixelBufferGetBaseAddress(buffer) else { return }
@@ -154,10 +232,27 @@ final class AgentDesktopCapture: NSObject, SCStreamOutput, SCStreamDelegate {
                 bytesPerRow: stride, space: CGColorSpaceCreateDeviceRGB(),
                 bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue).union(.byteOrder32Little),
                 provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent) else { return }
+        let state = shared.snapshot()
+        guard state.displayID != 0, state.displayBounds.width > 0, state.displayBounds.height > 0 else { return }
+        let pushed = hotFrames.push(
+            displayID: state.displayID,
+            displayBounds: state.displayBounds,
+            image: image,
+            capturedAt: ProcessInfo.processInfo.systemUptime
+        )
+        for notify in state.subscribers { notify(pushed.sequence) }
+        // Scale down only for the watch-only preview window; keep the 1x hot buffer untouched and zero JPEG encoding.
+        let target = AgentDesktopCapturePolicy.previewSize(width: width, height: height, fit: state.fitSize)
+        let previewImage: CGImage
+        if target.width < width || target.height < height {
+            previewImage = HotFrameGeometry.resize(image, width: target.width, height: target.height, quality: .low) ?? image
+        } else {
+            previewImage = image
+        }
         Task { @MainActor [weak self] in
             guard let self, !self.stopping, self.stream === stream, self.mayDisplayFrame?() == true else { return }
             self.frames += 1
-            self.onFrame?(image)
+            self.onFrame?(previewImage)
         }
     }
     nonisolated func stream(_ stream: SCStream, didStopWithError error: Error) {
@@ -169,6 +264,8 @@ final class AgentDesktopCapture: NSObject, SCStreamOutput, SCStreamDelegate {
             self.running = false
             self.policy.stopped()
             self.stream = nil
+            self.hotFrames.clear()
+            self.shared.clear()
             try? stream.removeStreamOutput(self, type: .screen)
             if personStop { self.onPersonStop?(); return }
             self.onFailure?(OpenCUError("AGENT_DESKTOP_LOST", "Agent desktop preview stopped: \(error.localizedDescription)"))

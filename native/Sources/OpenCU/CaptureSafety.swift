@@ -20,6 +20,35 @@ enum CaptureSafety {
     }
 }
 
+/// Pure diagnosis for macOS `NSWindow.SharingType.none` (`kCGWindowSharingState == 0`).
+/// Distinguishes target-app capture protection (e.g. WeChat 4.2.0) from missing OpenCU
+/// Screen Recording permission so the engine never silently returns desktop wallpaper.
+enum WindowSharingPolicy {
+    static let sharingNoneRawValue = Int(CGWindowSharingType.none.rawValue)
+
+    static func isCaptureProtected(_ sharingState: Int?) -> Bool {
+        sharingState == sharingNoneRawValue
+    }
+
+    static func captureProtectedError(appName: String, sharingState: Int = sharingNoneRawValue) -> OpenCUError {
+        OpenCUError(
+            "SCREEN_CAPTURE_PROTECTED",
+            "\(appName)'s window has screen-capture protection enabled (NSWindowSharingNone / kCGWindowSharingState=\(sharingState)), so macOS blocks capturing its contents. OpenCU's Screen Recording permission is granted, but the target app itself forbids capture (for example WeChat 4.2.0 privacy protection). Disable capture protection in the target app if available, or use exposed accessibility controls.",
+            details: [
+                "sharingState": sharingState,
+                "reason": "window_sharing_none",
+                "screenRecordingGranted": true,
+            ]
+        )
+    }
+
+    static func requireCapturable(sharingState: Int?, appName: String) throws {
+        if isCaptureProtected(sharingState) {
+            throw captureProtectedError(appName: appName, sharingState: sharingState ?? sharingNoneRawValue)
+        }
+    }
+}
+
 enum EngineResponsibility {
     // Set only after attaching the worker transport; independently corroborated by the OS.
     static var worker = false

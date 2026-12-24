@@ -8,6 +8,6 @@ let package = Package(
     targets: [.executableTarget(name: "OpenCU", linkerSettings: [
         .linkedFramework("AppKit"), .linkedFramework("ApplicationServices"),
         .linkedFramework("ScreenCaptureKit"), .linkedFramework("ImageIO"),
-        .linkedFramework("Carbon"),
+        .linkedFramework("Carbon"), .linkedFramework("Vision"),
     ])]
 )

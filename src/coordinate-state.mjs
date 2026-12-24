@@ -88,7 +88,8 @@ export function imageSize(bytes, mimeType) {
 
 function points(method, args) {
   if (method === 'drag') return [[args.from_x, args.from_y], [args.to_x, args.to_y]];
-  if (['click', 'scroll'].includes(method) && args.element_index === undefined && args.target === undefined) return [[args.x, args.y]];
+  if (['click', 'scroll'].includes(method) && args.element_index === undefined && args.target === undefined
+    && !(method === 'click' && args.ocrTarget !== undefined)) return [[args.x, args.y]];
   return [];
 }
 
@@ -101,8 +102,8 @@ export class CoordinateState {
     for (const [index, action] of actions.entries()) {
       const coordinates = points(action.method, action);
       if (!coordinates.length) continue;
-      if (index > 0) {
-        throw Object.assign(new Error(`Action ${index + 1} uses coordinates after an earlier UI action or wait. No actions were sent. End this batch before that action, call get_app_state with includeScreenshot: true, and inspect the new screenshot before continuing.`), { code: 'SCREENSHOT_REQUIRED' });
+      if (index > 0 && action.guard === undefined) {
+        throw Object.assign(new Error(`Action ${index + 1} uses coordinates after an earlier UI action or wait without a local guard. No actions were sent. End this batch before that action, call get_app_state with includeScreenshot: true, and inspect the new screenshot before continuing (or attach a local guard on macOS).`), { code: 'SCREENSHOT_REQUIRED' });
       }
       const snapshot = this.#snapshot;
       if (!snapshot || !snapshot.apps.includes(args.app)) {

@@ -12,8 +12,20 @@ indexed Accessibility elements, plus a screenshot when `includeScreenshot: true`
 On macOS, screenshots default to GPU-scaled `1x / <=1280px` JPEG (q=80); pass
 `lossless: true` for full-resolution 2× PNG or `region: { x, y, width, height }`
 (normalized `[0, 1]` or window-local points) for a zero-drift cropped ROI on
-`get_app_state`, `activate_app`, `run_actions` and `wait_for_change`. Input tools
-require a preceding observation of the same app and return the updated state.
+`get_app_state`, `activate_app`, `run_actions` and `wait_for_change`. On macOS,
+you can also pass `includeOCR: true` (on-device Apple Vision `zh-Hans`/`en-US`
+OCR returning window-local point boxes and an `ocrSignature` under
+`_meta["opencu/ocr"]`) and `ocrSinceSignature: "<sig>"` to suppress unchanged
+OCR lines or emit added/removed diffs. In virtual-display (`agent_desktop`) mode,
+unoccluded 1× screenshots, OCR and `FrameGate` checks reuse the running 1× hot
+frame buffer automatically and fall back to per-window capture when occluded or
+outside the virtual display. Windows with `NSWindowSharingNone`
+(`kCGWindowSharingState == 0`) return `SCREEN_CAPTURE_PROTECTED` instead of
+silent wallpaper or generic capture failure. Input tools require a preceding
+observation of the same app and return the updated state. `click` also accepts
+macOS-only `ocrTarget` (`"text"` or `{ text, match?, region? }`, failing closed
+with `OCR_NOT_FOUND` or `OCR_AMBIGUOUS`). `paste` preserves all `NSPasteboard`
+UTIs atomically and restores them only when `changeCount` is unchanged.
 Coordinates refer to the latest screenshot (validated strictly against PNG or
 JPEG SOF0/SOF2 dimensions). `activate_app` brings the target to the front when a
 step needs it.
@@ -21,8 +33,13 @@ step needs it.
 `run_actions` runs up to 16 known actions and returns one final state. On macOS
 it executes in-process inside the native Swift engine with zero per-step IPC and
 supports optional semantic targets `target: { role?, title?, identifier? }`
-(failing closed with `MACRO_DRIFT` when missing, disabled or ambiguous) plus
-per-step inline `until` local wait predicates.
+(failing closed with `MACRO_DRIFT` when missing, disabled or ambiguous),
+`ocrTarget` clicks, per-step inline `until` local wait predicates, and per-step
+local pre-execution `guard` assertions (`{ ocrContains?, ocrExact?,
+ocrNotContains?, region?, regionChanged?, threshold? }`, failing closed with
+`MACRO_GUARD_FAILED` before executing the step). Unguarded coordinates must still
+precede every other action (`SCREENSHOT_REQUIRED`); guarded later coordinates
+require a fresh pre-batch screenshot and pass local verification before input.
 
 `wait_for_change` (macOS only) waits locally inside the native engine using
 `AXObserver`, bounded scoped polling and a `160×120` luma MAD `FrameGate` before

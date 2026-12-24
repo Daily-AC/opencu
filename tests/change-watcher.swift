@@ -17,9 +17,10 @@ struct OpenCUChangeWatcherChecks {
                 let frameGateCount = try checkFrameGateNoiseAndShifts()
                 let issue5Count = try await checkIssue5Counterexamples()
                 let batchCount = try await checkBatchRunnerSafetyAndDrift()
+                let guardCount = try await checkStepGuardsAndHotFrameWake()
                 let bench = try benchmarkFrameGate160x120()
-                let total = semanticCount + specCount + frameGateCount + issue5Count + batchCount
-                print("\(total) ChangeWatcher, FrameGate & BatchRunner checks passed (all Issue #5 counterexamples verified, 0 live GUI calls)")
+                let total = semanticCount + specCount + frameGateCount + issue5Count + batchCount + guardCount
+                print("\(total) ChangeWatcher, FrameGate & BatchRunner checks passed (all Issue #5 + StepGuard counterexamples verified, 0 live GUI calls)")
                 print(bench)
                 exit(0)
             } catch {
@@ -912,6 +913,174 @@ struct OpenCUChangeWatcherChecks {
                 )
             }
             try expect(executed == 0, "Zero actions executed on coordinate preflight refusal", counter: &c)
+        }
+
+        return c
+    }
+
+    // MARK: - 5b. Locally-Guarded Batch Coordinates, OCR Targets & Reactive Hot-Frame Wakeup
+
+    @MainActor
+    static func checkStepGuardsAndHotFrameWake() async throws -> Int {
+        var c = 0
+
+        // 1. StepGuard parsing & anti-bypass validation (empty guard or regionChanged:false MUST fail!)
+        let parsedContains = try StepGuard.parse(["ocrContains": "林小夏", "region": ["x": 0.25, "y": 0.0, "width": 0.75, "height": 0.12]])
+        try expect(parsedContains.ocrContains == ["林小夏"] && parsedContains.needsOCR && !parsedContains.needsLuma,
+                   "StepGuard parses shorthand string ocrContains + region", counter: &c)
+        let parsedMulti = try StepGuard.parse(["ocrContains": ["林小夏", "在线"], "ocrNotContains": ["群聊"], "ocrExact": "林小夏", "regionChanged": true, "threshold": 0.02])
+        try expect(parsedMulti.ocrContains.count == 2 && parsedMulti.ocrNotContains == ["群聊"] && parsedMulti.ocrExact == "林小夏" && parsedMulti.regionChanged,
+                   "StepGuard parses full OCR + regionChanged combination", counter: &c)
+        for badGuard: Any in [
+            Arguments(),
+            ["regionChanged": false] as Arguments,
+            ["region": ["x": 0, "y": 0, "width": 100, "height": 50]] as Arguments,
+            ["ocrContains": "   "] as Arguments,
+            ["ocrContains": []] as Arguments,
+            ["ocrExact": ""] as Arguments,
+            ["ocrContains": "OK", "threshold": 0.0] as Arguments,
+            ["ocrContains": "OK", "threshold": 1.5] as Arguments,
+            ["ocrContains": "OK", "extra": true] as Arguments,
+        ] {
+            try expectError("INVALID_ARGUMENT", "Reject empty/invalid StepGuard: \(badGuard)", counter: &c) {
+                _ = try StepGuard.parse(badGuard)
+            }
+        }
+
+        // 2. StepGuard.evaluate positive & negative cases (region-scoped OCR + luma change)
+        let winSize = CGSize(width: 860, height: 652)
+        let lines = [
+            OCRLine(text: "林小夏", confidence: 0.99, bounds: CGRect(x: 260, y: 40, width: 70, height: 22)),
+            OCRLine(text: "产品讨论群", confidence: 0.98, bounds: CGRect(x: 30, y: 120, width: 90, height: 20)),
+        ]
+        let headerRegion = ScreenshotRegion(x: 240, y: 0, width: 620, height: 90)
+        let headerGuard = try StepGuard(ocrContains: ["林小夏"], ocrNotContains: ["产品讨论群"], region: headerRegion)
+        let okEval = headerGuard.evaluate(ocrLines: lines, ocrSignature: "ocr1:abc", windowSize: winSize)
+        if case .passed = okEval { c += 1 } else { throw OpenCUError("TEST_FAILED", "Expected headerGuard .passed") }
+
+        let wrongHeaderLines = [
+            OCRLine(text: "产品讨论群", confidence: 0.99, bounds: CGRect(x: 260, y: 40, width: 90, height: 22)),
+            OCRLine(text: "林小夏", confidence: 0.98, bounds: CGRect(x: 30, y: 120, width: 70, height: 20)),
+        ]
+        let failEval = headerGuard.evaluate(ocrLines: wrongHeaderLines, ocrSignature: "ocr1:def", windowSize: winSize)
+        if case .failed(let reason, _, let details) = failEval {
+            try expect(reason == "ocr_missing" && (details["observedOCR"] as? [String]) == ["产品讨论群"],
+                       "Misrouted header fails guard with ocr_missing and observed header OCR", counter: &c)
+        } else {
+            throw OpenCUError("TEST_FAILED", "Expected headerGuard .failed on wrong header")
+        }
+
+        let lumaGuard = try StepGuard(regionChanged: true, threshold: 0.01)
+        let frameA = LumaFrame.solid(100)
+        let frameB = LumaFrame.solid(160)
+        if case .passed = lumaGuard.evaluate(ocrLines: nil, lumaBaseline: frameA, lumaCurrent: frameB, windowSize: winSize) {
+            c += 1
+        } else {
+            throw OpenCUError("TEST_FAILED", "Expected regionChanged guard .passed when MAD >= threshold")
+        }
+        let lumaFail = lumaGuard.evaluate(ocrLines: nil, lumaBaseline: frameA, lumaCurrent: frameA, windowSize: winSize)
+        if case .failed(let reason, _, _) = lumaFail {
+            try expect(reason == "region_unchanged", "regionChanged guard fails when luma frame is unchanged", counter: &c)
+        } else {
+            throw OpenCUError("TEST_FAILED", "Expected regionChanged guard .failed when unchanged")
+        }
+
+        // 3. BatchRunner preflight: blind later coords still blocked; guarded later coords allowed ONLY with fresh screenshot; ocrTarget needs no screenshot
+        let guardedSteps = try BatchStep.parseSteps([
+            ["method": "click", "x": 100, "y": 50],
+            ["method": "paste", "text": "林小夏", "format": "text"],
+            ["method": "click", "ocrTarget": ["text": "林小夏", "region": ["x": 0, "y": 80, "width": 240, "height": 500]]],
+            ["method": "click", "x": 420, "y": 560, "guard": ["ocrContains": "林小夏", "region": ["x": 240, "y": 0, "width": 620, "height": 90]]],
+            ["method": "paste", "text": "你好", "format": "text"],
+            ["method": "click", "ocrTarget": ["text": "发送", "match": "exact"]],
+        ])
+        try expectError("SCREENSHOT_REQUIRED", "Guarded coords still require a pre-batch fresh screenshot", counter: &c) {
+            try BatchRunner.preflight(steps: guardedSteps, hasFreshScreenshot: false)
+        }
+        try BatchRunner.preflight(steps: guardedSteps, hasFreshScreenshot: true)
+        c += 1
+
+        let ocrOnlySteps = try BatchStep.parseSteps([
+            ["method": "press_key", "key": "Tab"],
+            ["method": "click", "ocrTarget": "发送"],
+        ])
+        try BatchRunner.preflight(steps: ocrOnlySteps, hasFreshScreenshot: false)
+        c += 1
+
+        // 4. BatchRunner.run positive (guard passes -> all 6 steps run) vs counterexample (guard fails -> ZERO paste/send!)
+        var ranPositive: [Int] = []
+        let posOutcome = try await BatchRunner.run(
+            steps: guardedSteps,
+            hasFreshScreenshot: true,
+            checkSafety: {},
+            checkWindowState: { _, _ in BatchWindowCheck(sameWindow: true) },
+            checkGuard: { _, idx in
+                try expect(idx == 3, "checkGuard invoked on step 4 (index 3)", counter: &c)
+                return okEval
+            },
+            executeStep: { _, idx, _ in ranPositive.append(idx); return .ok },
+            runUntil: { _, _ in fatalError("unexpected") }
+        )
+        if case .completed(let completed, _, _) = posOutcome {
+            try expect(completed == 6 && ranPositive == [0, 1, 2, 3, 4, 5],
+                       "Guarded chat batch runs all 6 steps in-process when guard passes", counter: &c)
+        } else {
+            throw OpenCUError("TEST_FAILED", "Expected .completed on positive guarded batch")
+        }
+
+        var ranNegative: [Int] = []
+        let negErr = try await expectAsyncError("MACRO_GUARD_FAILED", "Misrouted chat halts immediately at guard step before paste/send", counter: &c) {
+            _ = try await BatchRunner.run(
+                steps: guardedSteps,
+                hasFreshScreenshot: true,
+                checkSafety: {},
+                checkWindowState: { _, _ in BatchWindowCheck(sameWindow: true) },
+                checkGuard: { _, _ in failEval },
+                executeStep: { _, idx, _ in ranNegative.append(idx); return .ok },
+                runUntil: { _, _ in fatalError("unexpected") }
+            )
+        }
+        let negCompleted = negErr.details?["stepsCompleted"] as? Int
+        let negFailedStep = negErr.details?["failedStep"] as? Int
+        let negReason = negErr.details?["guardReason"] as? String
+        try expect(ranNegative == [0, 1, 2] && negCompleted == 3 && negFailedStep == 4 && negReason == "ocr_missing",
+                   "Counterexample: failed guard blocks click(composer), paste, and click(Send) with zero mis-send", counter: &c)
+
+        // 5. ChangeWatcherRunner reactive frameWakeStream wakes immediately on new hot frame (without waiting full 1000ms pollInterval)
+        do {
+            let spec = try WaitSpec.parse([
+                "regionChanged": ["threshold": 0.01],
+                "timeoutMs": 3000,
+                "pollIntervalMs": 1000, // Deliberately slow poll interval to prove frameWakeStream drives wakeup!
+                "coalesceMs": 0,
+            ])
+            var changed = false
+            let frameStream = AsyncStream<UInt64> { cont in
+                Task {
+                    try? await Task.sleep(nanoseconds: 35_000_000)
+                    changed = true
+                    cont.yield(42)
+                    cont.finish()
+                }
+            }
+            let t0 = ProcessInfo.processInfo.systemUptime
+            let res = try await ChangeWatcherRunner.run(
+                spec: spec,
+                checkSafety: {},
+                probe: { _ in
+                    WindowStateProbe(
+                        sameWindow: true,
+                        windowIdentity: "wid:hot",
+                        lumaFrame: changed ? frameB : frameA,
+                        timestampMs: (ProcessInfo.processInfo.systemUptime - t0) * 1000.0
+                    )
+                },
+                eventStream: nil,
+                frameWakeStream: frameStream
+            )
+            let wallMs = (ProcessInfo.processInfo.systemUptime - t0) * 1000.0
+            try expect(res.matched && res.reason == "region_changed" && wallMs < 400,
+                       "Hot-frame wake stream matched regionChanged in \(Int(wallMs)) ms (<400 ms despite 1000 ms pollInterval)", counter: &c)
         }
 
         return c

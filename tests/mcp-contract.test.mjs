@@ -234,10 +234,18 @@ const DEFAULT_HANDLER = `
       send({ event: 'agent_desktop', state: 'stopped', generation: 7, stoppedByPerson: true, parentLocked: false });
       return send({ id: q.id, error: { code: 'STOPPED_BY_PERSON', message: 'The person stopped this macOS connection.' } });
     }
-    if (q.params.includeScreenshot) {
-      return send({ id: q.id, result: q.params.lossless ? IMAGE_STATE : JPEG_STATE });
+    if (q.params.app === 'ProtectedApp' && (q.params.includeScreenshot || q.params.includeOCR)) {
+      return send({ id: q.id, error: { code: 'SCREEN_CAPTURE_PROTECTED', message: 'Window sets NSWindowSharingNone (kCGWindowSharingState=0).', data: { sharingState: 0, reason: 'window_sharing_none', screenRecordingGranted: true } } });
     }
-    return send({ id: q.id, result: STATE });
+    const base = q.params.includeScreenshot ? (q.params.lossless ? IMAGE_STATE : JPEG_STATE) : STATE;
+    if (q.params.includeOCR || q.params.ocrSinceSignature) {
+      const unchanged = q.params.ocrSinceSignature === 'ocr1:deadbeef00000001';
+      const ocr = unchanged
+        ? { changed: false, ocrSignature: 'ocr1:deadbeef00000001', lineCount: 2, elapsedMs: 3, source: 'hot_frame', summaryText: 'OCR unchanged (signature: ocr1:deadbeef00000001, 2 lines).' }
+        : { changed: true, ocrSignature: 'ocr1:deadbeef00000001', lineCount: 2, elapsedMs: 18, source: 'hot_frame', lines: [{ text: '林小夏', x: 40, y: 60, width: 70, height: 20, confidence: 0.99 }], summaryText: 'OCR (signature: ocr1:deadbeef00000001, 2 lines, 18 ms, source: hot_frame):\\n  "林小夏" @(40, 60, 70x20, conf=0.99)' };
+      return send({ id: q.id, result: { ...base, ocr } });
+    }
+    return send({ id: q.id, result: base });
   }
   if (q.method === 'wait_for_change') {
     if (q.params.app === 'HoldWait') { holdId = q.id; return; }
@@ -251,6 +259,9 @@ const DEFAULT_HANDLER = `
     }
     if (acts.some(a => a.method === 'click' && a.target?.title === 'MissingButton')) {
       return send({ id: q.id, error: { code: 'MACRO_DRIFT', message: 'Action 1 failed: Semantic target matched 0 live elements.', data: { stepsCompleted: 0, failedStep: 1, driftReason: 'missing', matchCount: 0 } } });
+    }
+    if (acts.some(a => a.guard?.ocrContains === 'WrongHeader')) {
+      return send({ id: q.id, error: { code: 'MACRO_GUARD_FAILED', message: 'Action 2 local guard failed: Expected OCR text "WrongHeader" was not found.', data: { stepsCompleted: 1, failedStep: 2, guardReason: 'ocr_missing', observedOCR: ['产品讨论群'] } } });
     }
     if (acts.some(a => a.method === 'click' && a.element_index === 99)) {
       return send({ id: q.id, result: { ok: true, outcome: 'unknown', code: 'ACTION_OUTCOME_UNKNOWN', stepsCompleted: 0, actionsAttempted: 1, failedStep: 1, app: STATE.app, message: 'The app did not confirm the action. Read state before continuing; do not repeat the action automatically.' } });
@@ -351,6 +362,10 @@ for (const target of ['node', 'swift']) {
       ['run_actions', { app: 'Fixture', actions: [{ method: 'wait', ms: 15001 }] }],
       ['run_actions', { app: 'Fixture', actions: [{ method: 'press_key', key: 'a', duration: 31 }] }],
       ['run_actions', { app: 'Fixture', actions: [{ method: 'click', target: {} }] }],
+      ['run_actions', { app: 'Fixture', actions: [{ method: 'click', x: 10, y: 10, guard: {} }] }],
+      ['run_actions', { app: 'Fixture', actions: [{ method: 'click', x: 10, y: 10, guard: { regionChanged: false } }] }],
+      ['click', { app: 'Fixture', ocrTarget: '   ' }],
+      ['click', { app: 'Fixture', ocrTarget: 'OK', x: 10, y: 20 }],
       ['run_actions', { app: 'Fixture', actions: [{ method: 'bogus' }] }],
     ];
     for (const [name, args] of invalidCalls) {
@@ -475,6 +490,45 @@ for (const target of ['node', 'swift']) {
     assert.equal(opaqueSteal.result.isError, true);
     assert.equal(opaqueSteal.result._meta['opencu/error'], 'OPAQUE_FOCUS_STOLE');
 
+    // Vision OCR payload, unchanged signature suppression (without hiding OCR behind AX diff), guarded batch & SCREEN_CAPTURE_PROTECTED
+    const ocr1 = await client.callTool('get_app_state', { app: 'Fixture', includeOCR: true });
+    assert.equal(ocr1.result.isError ?? false, false);
+    assert.equal(ocr1.result._meta['opencu/ocr'].changed, true);
+    assert.equal(ocr1.result._meta['opencu/ocr'].ocrSignature, 'ocr1:deadbeef00000001');
+    assert.equal(ocr1.result._meta['opencu/ocr'].summaryText, undefined, 'summaryText is stripped from structured _meta');
+    assert.match(ocr1.result.content[0].text, /林小夏/, 'OCR summary appended even when AX tree has no changes');
+
+    const ocr2 = await client.callTool('get_app_state', { app: 'Fixture', includeOCR: true, ocrSinceSignature: 'ocr1:deadbeef00000001' });
+    assert.equal(ocr2.result.isError ?? false, false);
+    assert.equal(ocr2.result._meta['opencu/ocr'].changed, false);
+    assert.equal(ocr2.result._meta['opencu/ocr'].lines, undefined);
+    assert.match(ocr2.result.content[0].text, /OCR unchanged/);
+
+    // Standalone ocrTarget click returns OCR tail read without forcing full screenshot
+    const ocrClick = await client.callTool('click', { app: 'Fixture', ocrTarget: { text: '林小夏', match: 'exact' } });
+    assert.equal(ocrClick.result.isError ?? false, false);
+    assert.equal(ocrClick.result.content.some(c => c.type === 'image'), false);
+    assert.equal(ocrClick.result._meta['opencu/ocr'].ocrSignature, 'ocr1:deadbeef00000001');
+
+    // Guarded index > 0 coordinate step allowed with fresh screenshot; MACRO_GUARD_FAILED propagates cleanly
+    await client.callTool('get_app_state', { app: 'Fixture', includeScreenshot: true });
+    const guardedFail = await client.callTool('run_actions', {
+      app: 'Fixture',
+      actions: [
+        { method: 'click', x: 10, y: 10 },
+        { method: 'click', x: 20, y: 20, guard: { ocrContains: 'WrongHeader' } },
+      ],
+    });
+    assert.equal(guardedFail.result.isError, true);
+    assert.equal(guardedFail.result._meta['opencu/error'], 'MACRO_GUARD_FAILED');
+    assert.equal(guardedFail.result._meta['opencu/errorDetails'].guardReason, 'ocr_missing');
+
+    // SCREEN_CAPTURE_PROTECTED propagation
+    const protectedErr = await client.callTool('get_app_state', { app: 'ProtectedApp', includeScreenshot: true });
+    assert.equal(protectedErr.result.isError, true);
+    assert.equal(protectedErr.result._meta['opencu/error'], 'SCREEN_CAPTURE_PROTECTED');
+    assert.equal(protectedErr.result._meta['opencu/errorDetails'].sharingState, 0);
+
     // Unknown AX outcome stops batch & clears diff
     const unk = await client.callTool('run_actions', {
       app: 'Fixture',
@@ -500,6 +554,7 @@ for (const target of ['node', 'swift']) {
       ['activate_app', { app: 'Fixture' }],
       ['wait_for_change', { app: 'Fixture', textAppears: ['OK'] }],
       ['get_app_state', { app: 'Fixture', includeScreenshot: true }],
+      ['get_app_state', { app: 'Fixture', includeOCR: true }],
     ]) {
       const refused = await client.callTool(tool, args);
       assert.equal(refused.result.isError, true);

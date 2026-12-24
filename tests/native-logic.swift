@@ -25,6 +25,7 @@ struct OpenCUInputLogicChecks {
                 try checkAppNames()
                 try await checkMultiAgentCollaboration()
                 try await checkFastPathAndAdaptiveScreenshots()
+                try await checkVisionOCRClipboardFocusLatchAndSharing()
                 exit(0)
             } catch {
                 FileHandle.standardError.write(Data("FAIL: \(error)\n".utf8))
@@ -1264,5 +1265,253 @@ struct OpenCUInputLogicChecks {
                    "lossless: true encoder emits valid PNG framing")
 
         print("\(checked) AXWebArea polling, adaptive 1x/<=1280px/ROI zero-drift geometry, and offscreen JPEG/PNG encoding checks passed")
+    }
+
+    @MainActor static func checkVisionOCRClipboardFocusLatchAndSharing() async throws {
+        var checked = 0
+        func expect(_ condition: @autoclosure () -> Bool, _ message: String) throws {
+            guard condition() else { throw OpenCUError("TEST_FAILED", message) }
+            checked += 1
+        }
+        func fails(_ code: String, _ body: () throws -> Void) throws {
+            do { try body(); try expect(false, "Expected \(code)") }
+            catch let error as OpenCUError { try expect(error.code == code, "\(error.code) != \(code)") }
+        }
+
+        // 1. Vision OCR pure geometry, canonical sort, jitter-stable signatures, diffs, and fail-closed targeting.
+        let roi = CGRect(x: 100, y: 50, width: 400, height: 200)
+        // Vision bottom-left (0.25, 0.25, 0.5, 0.25) -> top-left norm y = 1 - 0.25 - 0.25 = 0.50 -> y = 50 + 100 = 150
+        let localRect = VisionOCR.windowLocalRect(visionBox: CGRect(x: 0.25, y: 0.25, width: 0.5, height: 0.25), in: roi)
+        try expect(abs(localRect.minX - 200) < 0.01 && abs(localRect.minY - 150) < 0.01
+                   && abs(localRect.width - 200) < 0.01 && abs(localRect.height - 50) < 0.01,
+                   "Vision bottom-left normalized box maps cleanly into top-left window-local points")
+
+        let l1 = OCRLine(text: "林小夏", confidence: 0.99, bounds: CGRect(x: 40, y: 60, width: 80, height: 20))
+        let l2 = OCRLine(text: "发送", confidence: 0.98, bounds: CGRect(x: 760, y: 600, width: 56, height: 28))
+        let l1Jitter = OCRLine(text: "林小夏", confidence: 0.97, bounds: CGRect(x: 41, y: 61, width: 80, height: 20))
+        let sig1 = VisionOCR.computeSignature(lines: [l2, l1])
+        let sig2 = VisionOCR.computeSignature(lines: [l1Jitter, l2])
+        let sig3 = VisionOCR.computeSignature(lines: [l1, OCRLine(text: "新消息", confidence: 0.95, bounds: CGRect(x: 280, y: 200, width: 90, height: 20)), l2])
+        try expect(sig1.hasPrefix("ocr1:") && sig1 == sig2 && sig1 != sig3,
+                   "OCR signature is order/jitter stable and changes when text changes")
+
+        let ocrRes = OCRResult(lines: [l1, l2], signature: sig1, elapsedMs: 12, source: "hot_frame", regionPoints: nil)
+        let unchangedPayload = VisionOCR.formatPayload(result: ocrRes, sinceSignature: sig1, previousLines: [l1, l2])
+        try expect(unchangedPayload.json["changed"] as? Bool == false
+                   && unchangedPayload.json["lines"] == nil
+                   && unchangedPayload.json["ocrSignature"] as? String == sig1
+                   && unchangedPayload.summaryText.contains("OCR unchanged"),
+                   "Matching ocrSinceSignature returns compact payload with zero redundant lines")
+
+        let updatedRes = OCRResult(lines: [l1, OCRLine(text: "新消息", confidence: 0.95, bounds: CGRect(x: 280, y: 200, width: 90, height: 20)), l2],
+                                   signature: sig3, elapsedMs: 14, source: "hot_frame", regionPoints: nil)
+        let diffPayload = VisionOCR.formatPayload(result: updatedRes, sinceSignature: sig1, previousLines: [l1, l2])
+        try expect(diffPayload.json["changed"] as? Bool == true
+                   && (diffPayload.json["added"] as? [String]) == ["新消息"]
+                   && (diffPayload.json["lines"] as? [Arguments])?.count == 3,
+                   "Changed OCR signature emits structured lines plus added/removed diff")
+
+        // Fail-closed OCRTarget matching: unique match succeeds, missing -> OCR_NOT_FOUND, duplicate -> OCR_AMBIGUOUS (never clicks first!)
+        let winSize = CGSize(width: 860, height: 652)
+        let uniqueMatch = try VisionOCR.matchTarget(try OCRTarget(text: "发送", match: .exact), in: [l1, l2], windowSize: winSize)
+        try expect(uniqueMatch == l2, "Unique exact OCRTarget matches expected button")
+        try fails("OCR_NOT_FOUND") {
+            _ = try VisionOCR.matchTarget(try OCRTarget(text: "不存在按钮"), in: [l1, l2], windowSize: winSize)
+        }
+        let dupLines = [
+            OCRLine(text: "林小夏", confidence: 0.99, bounds: CGRect(x: 40, y: 120, width: 70, height: 22)),
+            OCRLine(text: "林小夏", confidence: 0.99, bounds: CGRect(x: 260, y: 40, width: 70, height: 22)),
+        ]
+        do {
+            _ = try VisionOCR.matchTarget(try OCRTarget(text: "林小夏"), in: dupLines, windowSize: winSize)
+            try expect(false, "Ambiguous OCR target must throw OCR_AMBIGUOUS")
+        } catch let err as OpenCUError {
+            try expect(err.code == "OCR_AMBIGUOUS"
+                       && (err.details?["candidates"] as? [Arguments])?.count == 2,
+                       "Ambiguous OCRTarget fails closed with OCR_AMBIGUOUS listing both candidates")
+        }
+        // Region disambiguates the two "林小夏" matches cleanly!
+        let disambiguated = try VisionOCR.matchTarget(
+            try OCRTarget(text: "林小夏", match: .exact, region: ScreenshotRegion(x: 0, y: 80, width: 200, height: 200)),
+            in: dupLines,
+            windowSize: winSize
+        )
+        try expect(disambiguated == dupLines[0], "Region disambiguates multiple identical OCR lines cleanly")
+
+        // Real offscreen Apple Vision VNRecognizeTextRequest (Chinese + English) without any GUI window!
+        do {
+            let width = 640, height = 320
+            let rep = NSBitmapImageRep(
+                bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height,
+                bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+            )!
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+            NSColor.white.setFill()
+            NSRect(x: 0, y: 0, width: width, height: height).fill()
+            let titleFont = NSFont.systemFont(ofSize: 28, weight: .semibold)
+            let attrs: [NSAttributedString.Key: Any] = [.font: titleFont, .foregroundColor: NSColor.black]
+            // AppKit NSBitmapImageRep origin is bottom-left: y=240 is near top (~y=50 top-left), y=40 is near bottom (~y=250 top-left)
+            NSAttributedString(string: "林小夏", attributes: attrs).draw(at: NSPoint(x: 40, y: 240))
+            NSAttributedString(string: "OpenCU 2026", attributes: attrs).draw(at: NSPoint(x: 40, y: 140))
+            NSAttributedString(string: "发送", attributes: attrs).draw(at: NSPoint(x: 500, y: 40))
+            NSGraphicsContext.restoreGraphicsState()
+            let testImage = rep.cgImage!
+            let recognized = try await VisionOCR.recognize(
+                image: testImage,
+                windowSize: CGSize(width: width, height: height),
+                source: "offscreen_test"
+            )
+            try expect(recognized.lines.contains(where: { $0.text.contains("林小夏") }),
+                       "Apple Vision recognizes zh-Hans Chinese text offscreen (saw: \(recognized.lines.map(\.text)))")
+            try expect(recognized.lines.contains(where: { $0.text.contains("OpenCU") }),
+                       "Apple Vision recognizes en-US English text offscreen")
+            let sendHit = try VisionOCR.matchTarget(try OCRTarget(text: "发送", match: .exact), in: recognized.lines, windowSize: CGSize(width: width, height: height))
+            try expect(sendHit.center.x > 480 && sendHit.center.y > 220,
+                       "Recognized '发送' maps to bottom-right top-left coords (\(sendHit.center))")
+        }
+
+        // 2. Full-UTI atomic ClipboardTransaction tests on isolated NSPasteboard.withUniqueName() (never touches general pasteboard!)
+        do {
+            func tempStringItem(_ text: String) -> [NSPasteboardItem] {
+                let item = NSPasteboardItem()
+                item.setString(text, forType: .string)
+                return [item]
+            }
+
+            // (a) Plain text CJK lossless backup & restore
+            let pbText = NSPasteboard.withUniqueName()
+            defer { pbText.releaseGlobally() }
+            pbText.clearContents()
+            let origText = "原始中文剪贴板\n第二行 🚀"
+            pbText.setString(origText, forType: .string)
+            let snap1 = try ClipboardTransaction.capture(from: pbText)
+            let cc1 = try ClipboardTransaction.writeTemporary(tempStringItem("临时粘贴内容"), to: pbText)
+            try expect(pbText.string(forType: .string) == "临时粘贴内容", "Temporary paste content written cleanly")
+            try expect(ClipboardTransaction.restoreIfUnchanged(snap1, ownedChangeCount: cc1, to: pbText),
+                       "Unchanged changeCount restores original plain-text clipboard")
+            try expect(pbText.string(forType: .string) == origText, "Original CJK plain text restored bit-for-bit")
+
+            // (b) Multi-UTI (binary PNG + RTF + HTML + custom binary UTI) + multi-item lossless backup & restore
+            let pbRich = NSPasteboard.withUniqueName()
+            defer { pbRich.releaseGlobally() }
+            pbRich.clearContents()
+            let customType = NSPasteboard.PasteboardType("dev.opencu.test.binary")
+            let pngBytes = Data([137, 80, 78, 71, 13, 10, 26, 10, 0xDE, 0xAD, 0xBE, 0xEF, 1, 2, 3, 4])
+            let rtfBytes = Data("{\\rtf1\\ansi Hello \\b OpenCU\\b0}".utf8)
+            let htmlBytes = Data("<p>Hello <b>OpenCU</b></p>".utf8)
+            let customBytes = Data([0x00, 0x01, 0xFF, 0x7F, 0x42, 0x99])
+            let item1 = NSPasteboardItem()
+            item1.setData(pngBytes, forType: .png)
+            item1.setData(rtfBytes, forType: .rtf)
+            item1.setData(htmlBytes, forType: .html)
+            item1.setData(customBytes, forType: customType)
+            item1.setString("Fallback text", forType: .string)
+            let item2 = NSPasteboardItem()
+            item2.setString("Second pasteboard item", forType: .string)
+            pbRich.writeObjects([item1, item2])
+            let snap2 = try ClipboardTransaction.capture(from: pbRich)
+            let cc2 = try ClipboardTransaction.writeTemporary(tempStringItem("Temp paste payload"), to: pbRich)
+            try expect(pbRich.data(forType: .png) == nil, "Temp write replaced rich pasteboard during paste")
+            try expect(ClipboardTransaction.restoreIfUnchanged(snap2, ownedChangeCount: cc2, to: pbRich),
+                       "Rich multi-UTI multi-item pasteboard restored when changeCount unchanged")
+            let restoredItems = pbRich.pasteboardItems ?? []
+            try expect(restoredItems.count == 2, "Restored exact multi-item count (\(restoredItems.count))")
+            try expect(restoredItems[0].data(forType: .png) == pngBytes, "Restored binary PNG UTI bit-for-bit")
+            try expect(restoredItems[0].data(forType: .rtf) == rtfBytes, "Restored RTF UTI bit-for-bit")
+            try expect(restoredItems[0].data(forType: .html) == htmlBytes, "Restored HTML UTI bit-for-bit")
+            try expect(restoredItems[0].data(forType: customType) == customBytes, "Restored custom binary UTI bit-for-bit")
+            try expect(restoredItems[0].string(forType: .string) == "Fallback text"
+                       && restoredItems[1].string(forType: .string) == "Second pasteboard item",
+                       "Restored text UTIs across both items")
+
+            // (c) Concurrent modification (changeCount advanced) preserves user's new content without overwriting
+            let pbConcurrent = NSPasteboard.withUniqueName()
+            defer { pbConcurrent.releaseGlobally() }
+            pbConcurrent.clearContents()
+            pbConcurrent.setString("Before paste", forType: .string)
+            let snap3 = try ClipboardTransaction.capture(from: pbConcurrent)
+            let cc3 = try ClipboardTransaction.writeTemporary(tempStringItem("Agent pasted"), to: pbConcurrent)
+            // Simulate user copying something else while paste settles
+            pbConcurrent.clearContents()
+            pbConcurrent.setString("User newly copied secret", forType: .string)
+            try expect(!ClipboardTransaction.restoreIfUnchanged(snap3, ownedChangeCount: cc3, to: pbConcurrent),
+                       "Concurrent clipboard edit skips restore (returns false)")
+            try expect(pbConcurrent.string(forType: .string) == "User newly copied secret",
+                       "User's concurrent clipboard content is preserved untouched")
+
+            // (d) Empty clipboard stays empty after restore
+            let pbEmpty = NSPasteboard.withUniqueName()
+            defer { pbEmpty.releaseGlobally() }
+            pbEmpty.clearContents()
+            let snap4 = try ClipboardTransaction.capture(from: pbEmpty)
+            let cc4 = try ClipboardTransaction.writeTemporary(tempStringItem("Temp"), to: pbEmpty)
+            try expect(ClipboardTransaction.restoreIfUnchanged(snap4, ownedChangeCount: cc4, to: pbEmpty)
+                       && (pbEmpty.pasteboardItems ?? []).isEmpty,
+                       "Empty clipboard is cleanly cleared back to empty on restore")
+        }
+
+        // 3. OpaqueFocusStealLatch: granular triggeringAction diagnostics + clean resetSession()
+        do {
+            var currentFront: pid_t = 9001
+            let latch = OpaqueFocusStealLatch(
+                observeWorkspace: false,
+                frontmostProvider: { (currentFront, currentFront == 9001 ? "com.example.user" : "com.example.chat") },
+                humanInputAgeProvider: { 10.0 },
+                restoreFrontmostApp: { pid in currentFront = pid; return true }
+            )
+            do {
+                _ = try await latch.guardOpaqueTarget(
+                    targetPID: 9002, isOpaque: true, isFrontmost: false,
+                    actionDescription: "press_key(Return)",
+                    settleNanoseconds: 5_000_000,
+                    onTrip: {}
+                ) {
+                    currentFront = 9002
+                    latch.handleActivation(pid: 9002, bundleID: "com.example.chat")
+                    return "blocked"
+                }
+                try expect(false, "Expected OPAQUE_FOCUS_STOLE with triggeringAction")
+            } catch let err as OpenCUError {
+                try expect(err.code == "OPAQUE_FOCUS_STOLE"
+                           && err.message.contains("press_key(Return)")
+                           && err.details?["triggeringAction"] as? String == "press_key(Return)"
+                           && (err.details?["guidance"] as? String)?.contains("agent_desktop") == true,
+                           "OPAQUE_FOCUS_STOLE reports exact triggeringAction and actionable guidance")
+            }
+            try expect(latch.latchRecord(pid: 9002)?.triggeringAction == "press_key(Return)",
+                       "Latch retains structured OpaqueFocusStealRecord for status/observation")
+            latch.cancelWatching()
+            try expect(latch.isLatched(pid: 9002), "cancelWatching preserves safety latch mid-session")
+            latch.resetSession()
+            try expect(!latch.isLatched(pid: 9002) && latch.latchRecord(pid: 9002) == nil && latch.allLatchRecords.isEmpty,
+                       "resetSession cleanly resets latch and records for next virtual-display session")
+        }
+
+        // 4. WindowSharingPolicy: explicit NSWindowSharingNone (kCGWindowSharingState == 0) diagnosis
+        do {
+            try expect(WindowSharingPolicy.isCaptureProtected(0)
+                       && !WindowSharingPolicy.isCaptureProtected(1)
+                       && !WindowSharingPolicy.isCaptureProtected(2)
+                       && !WindowSharingPolicy.isCaptureProtected(nil),
+                       "WindowSharingPolicy flags only kCGWindowSharingNone (0)")
+            try WindowSharingPolicy.requireCapturable(sharingState: 1, appName: "NormalApp")
+            try WindowSharingPolicy.requireCapturable(sharingState: nil, appName: "UnknownApp")
+            do {
+                try WindowSharingPolicy.requireCapturable(sharingState: 0, appName: "WeChat")
+                try expect(false, "Expected SCREEN_CAPTURE_PROTECTED for sharingState == 0")
+            } catch let err as OpenCUError {
+                try expect(err.code == "SCREEN_CAPTURE_PROTECTED"
+                           && err.message.contains("NSWindowSharingNone")
+                           && err.message.contains("Screen Recording permission is granted")
+                           && err.details?["sharingState"] as? Int == 0
+                           && err.details?["reason"] as? String == "window_sharing_none"
+                           && err.details?["screenRecordingGranted"] as? Bool == true,
+                           "SCREEN_CAPTURE_PROTECTED distinguishes app capture protection from missing Screen Recording permission")
+            }
+        }
+
+        print("\(checked) Vision OCR (pure + offscreen zh-Hans/en-US), full-UTI ClipboardTransaction, OpaqueFocusStealLatch granularity, and SCREEN_CAPTURE_PROTECTED checks passed")
     }
 }

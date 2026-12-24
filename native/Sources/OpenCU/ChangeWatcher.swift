@@ -1353,6 +1353,7 @@ struct ChangeWatcherStateMachine {
 enum ChangeWatcherRunner {
     private enum WatchTick {
         case event(WatchNotificationEvent)
+        case frameTick
         case pollTick
         case deadline
     }
@@ -1363,6 +1364,7 @@ enum ChangeWatcherRunner {
         checkSafety: @MainActor @escaping () throws -> Void,
         probe: @MainActor @escaping (_ needLuma: Bool) async throws -> WindowStateProbe,
         eventStream: AsyncStream<WatchNotificationEvent>? = nil,
+        frameWakeStream: AsyncStream<UInt64>? = nil,
         nowMs: @MainActor @escaping () -> Double = { ProcessInfo.processInfo.systemUptime * 1000.0 },
         sleepMs: @MainActor @escaping (Double) async throws -> Void = { ms in
             guard ms > 0 else { return }
@@ -1404,6 +1406,15 @@ enum ChangeWatcherRunner {
             }
         }
 
+        let frameForwarder: Task<Void, Never>? = (spec.needsLuma ? frameWakeStream : nil).map { stream in
+            Task { @MainActor in
+                for await _ in stream {
+                    if Task.isCancelled { break }
+                    continuation.yield(.frameTick)
+                }
+            }
+        }
+
         let pollDriver = Task { @MainActor in
             while !Task.isCancelled {
                 let remaining = deadlineMs - nowMs()
@@ -1432,6 +1443,7 @@ enum ChangeWatcherRunner {
 
         defer {
             eventForwarder?.cancel()
+            frameForwarder?.cancel()
             pollDriver.cancel()
             continuation.finish()
         }
@@ -1457,7 +1469,7 @@ enum ChangeWatcherRunner {
                     // Zero extra wakes or probes for coalesced noise ticks.
                     continue
                 }
-            case .pollTick:
+            case .frameTick, .pollTick:
                 let sampled = try await probe(spec.needsLuma)
                 try checkSafety()
                 try Task.checkCancellation()

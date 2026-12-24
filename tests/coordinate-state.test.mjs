@@ -202,3 +202,38 @@ test('counterexample: truncated, corrupted, unsupported-SOF, and mime-mismatched
   assert.equal(imageSize(valid, 'image/png'), undefined);
   assert.equal(imageSize(valid, 'image/webp'), undefined);
 });
+
+test('guarded later coordinate steps require a fresh pre-batch screenshot and stay bounded, while blind later coordinates stay rejected', () => {
+  const guard = new CoordinateState();
+  // ocrTarget requires zero screenshot even after earlier actions
+  assert.doesNotThrow(() => guard.before('run_actions', {
+    app,
+    actions: [{ method: 'press_key', key: 'Tab' }, { method: 'click', ocrTarget: '发送' }],
+  }));
+  // Guarded later coords without fresh screenshot STILL fail closed with SCREENSHOT_REQUIRED
+  assert.throws(() => guard.before('run_actions', {
+    app,
+    actions: [{ method: 'press_key', key: 'Tab' }, { method: 'click', x: 100, y: 200, guard: { ocrContains: '林小夏' } }],
+  }), { code: 'SCREENSHOT_REQUIRED' });
+
+  observe(guard);
+  // Blind later coords STILL rejected even with a fresh screenshot!
+  assert.throws(() => guard.before('run_actions', {
+    app,
+    actions: [{ method: 'click', x: 100, y: 200 }, { method: 'click', x: 300, y: 400 }],
+  }), { code: 'SCREENSHOT_REQUIRED' });
+  // Guarded later coords with out-of-bounds point STILL rejected without consuming screenshot!
+  assert.throws(() => guard.before('run_actions', {
+    app,
+    actions: [{ method: 'click', x: 100, y: 200 }, { method: 'click', x: 900, y: 200, guard: { ocrContains: '林小夏' } }],
+  }), /outside the last screenshot/);
+  // Guarded later coords with in-bounds points succeed!
+  assert.doesNotThrow(() => guard.before('run_actions', {
+    app,
+    actions: [
+      { method: 'click', x: 100, y: 200 },
+      { method: 'paste', text: '林小夏', format: 'text' },
+      { method: 'click', x: 400, y: 600, guard: { ocrContains: '林小夏' } },
+    ],
+  }));
+});

@@ -27,6 +27,17 @@ final class AgentDesktopController {
     var onInputPause: (() -> Void)?
     private(set) var inputPause: OpenCUError?
     var ownsDesktop: Bool { state.ownsDesktop }
+    var hotFrameReady: Bool { state.ready && capture.running && !state.stoppedByPerson && display.id != nil && display.frame != nil }
+    func latestHotFrame() -> HotFrame? {
+        guard hotFrameReady, let id = display.id else { return nil }
+        return capture.hotFrames.latest(for: id)
+    }
+    func subscribeHotFrames(_ listener: @escaping @Sendable (UInt64) -> Void) -> UUID {
+        capture.subscribeHotFrames(listener)
+    }
+    func unsubscribeHotFrames(_ id: UUID) {
+        capture.unsubscribeHotFrames(id)
+    }
     private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
 
     init(display: AgentDisplay) {
@@ -72,7 +83,7 @@ final class AgentDesktopController {
         if state.lock(locked) {
             observedGeneration = nil; onInvalidate?(); event()
             consent.cancel(); consentAnswer = false; window.clearConsent()
-            if locked { window.clearFrame(); window.status(.locked) }
+            if locked { window.clearFrame(); capture.hotFrames.clear(); window.status(.locked) }
         }
         if locked { throw OpenCUError("SCREEN_LOCKED", "macOS is locked. Unlock and read fresh state before continuing.") }
         let front = NSWorkspace.shared.frontmostApplication
@@ -118,7 +129,7 @@ final class AgentDesktopController {
             _ = try await display.create()
             try Task.checkCancellation()
             guard let id = display.id else { throw OpenCUError("AGENT_DESKTOP_UNAVAILABLE", "No agent display was created.") }
-            try await capture.start(displayID: id)
+            try await capture.start(displayID: id, displayBounds: display.frame)
             try Task.checkCancellation(); try requireUnlocked(checkDialog: false)
             if let failure { throw failure }
             transition(.running)
@@ -190,7 +201,8 @@ final class AgentDesktopController {
             "generation": state.generation,
             "displayID": display.id.map { $0 as Any } ?? NSNull(),
             "preview": ["running": capture.running, "frames": capture.frames, "interactive": false,
-                        "windowID": window.windowID.map { $0 as Any } ?? NSNull()],
+                        "windowID": window.windowID.map { $0 as Any } ?? NSNull(),
+                        "hotFrameBuffer": capture.hotBufferSummary],
             "windows": display.savedWindows, "cleanup": cleanup]
         if let frame = display.frame { result["displayFrame"] = agentDisplayRectJSON(frame) }
         if let lockFailure { result["error"] = lockFailure.code; result["message"] = lockFailure.message }

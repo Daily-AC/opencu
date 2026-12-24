@@ -54,6 +54,7 @@ def main() -> int:
         subprocess.run([
             "xcrun", "swiftc", "-parse-as-library",
             str(sources / "AgentDesktopCapturePolicy.swift"),
+            str(sources / "HotFrameBuffer.swift"),
             str(root / "tests/agent-desktop-capture.swift"), "-o", str(capture),
         ], cwd=root, check=True)
         subprocess.run([str(capture)], cwd=root, check=True, timeout=30)
@@ -80,7 +81,10 @@ def main() -> int:
         subprocess.run([
             "xcrun", "swiftc", "-parse-as-library", "-module-name", "OpenCUChangeWatcherTests",
             "-target", f"{platform.machine()}-apple-macos14.0",
+            "-framework", "Vision",
             str(sources / "Types.swift"),
+            str(sources / "ObservationFastPath.swift"),
+            str(sources / "VisionOCR.swift"),
             str(sources / "ChangeWatcher.swift"),
             str(sources / "BatchRunner.swift"),
             str(root / "tests/change-watcher.swift"),
@@ -92,9 +96,12 @@ def main() -> int:
         subprocess.run([
             "xcrun", "swiftc", "-parse-as-library",
             "-target", f"{platform.machine()}-apple-macos14.0",
+            "-framework", "Vision",
             str(sources / "Types.swift"),
             str(sources / "ChangeWatcher.swift"),
             str(sources / "ObservationFastPath.swift"),
+            str(sources / "VisionOCR.swift"),
+            str(sources / "BatchRunner.swift"),
             str(sources / "AgentHub.swift"),
             str(sources / "CaptureSafety.swift"),
             str(sources / "WorkerTransport.swift"),
@@ -113,10 +120,13 @@ def main() -> int:
         compilation = subprocess.run([
             "xcrun", "swiftc", "-parse-as-library", "-module-name", "OpenCULogicTests",
             "-target", f"{platform.machine()}-apple-macos14.0",
+            "-framework", "Vision",
             str(sources / "Types.swift"),
             str(sources / "ChangeWatcher.swift"),
-            str(sources / "BatchRunner.swift"),
             str(sources / "ObservationFastPath.swift"),
+            str(sources / "VisionOCR.swift"),
+            str(sources / "BatchRunner.swift"),
+            str(sources / "HotFrameBuffer.swift"),
             str(sources / "AgentHub.swift"),
             str(sources / "WorkerTransport.swift"),
             str(sources / "WorkerLauncher.swift"),
