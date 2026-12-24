@@ -515,6 +515,70 @@ struct OpenCUInputLogicChecks {
         expect(movedFrame.size == originalFrame.size && bottomRight.contains(movedFrame), "Move preserves a fitting window's size")
         let clamped = try AgentDisplayGeometry.destination(original: CGRect(x: 0, y: 0, width: 4000, height: 2000), display: bottomRight)
         expect(bottomRight.contains(clamped) && clamped.width == 1600, "Oversized target is fitted within display margins")
+        // Restoration write order, cross-display convergence, clamping and oversized-window boundaries.
+        let restoreTarget = CGRect(x: 190, y: 255, width: 1160, height: 762)
+        let virtualDisplay = CGRect(x: 1728, y: 1117, width: 1728, height: 1085)
+        expect(AgentDisplayRestorePolicy.initialWrites(
+            current: CGRect(x: 1792, y: 1181, width: 1160, height: 762), target: restoreTarget
+        ) == [.position(restoreTarget.origin)], "Unchanged size moves directly without redundant size writes")
+        expect(AgentDisplayRestorePolicy.initialWrites(
+            current: CGRect(x: 1729, y: 1148, width: 1726, height: 1053), target: restoreTarget
+        ) == [.size(restoreTarget.size), .position(restoreTarget.origin)],
+               "Near-fullscreen window shrinks on the virtual display before crossing back")
+        let nearFullTarget = CGRect(x: 0, y: 33, width: 1728, height: 1019)
+        expect(AgentDisplayRestorePolicy.initialWrites(
+            current: CGRect(x: 1792, y: 1181, width: 1600, height: 957), target: nearFullTarget
+        ) == [.position(nearFullTarget.origin), .size(nearFullTarget.size), .position(nearFullTarget.origin)],
+               "Growing window crosses before expanding so the virtual display does not clamp")
+        expect(AgentDisplayRestorePolicy.initialWrites(
+            current: CGRect(x: 1729, y: 1181, width: 1726, height: 500), target: restoreTarget
+        ) == [.size(CGSize(width: 1160, height: 500)), .position(restoreTarget.origin),
+              .size(restoreTarget.size), .position(restoreTarget.origin)],
+               "Mixed-axis restore shrinks oversized width first, then grows height on destination")
+        expect(!AgentDisplayRestorePolicy.leftAgentDisplay(
+            CGRect(x: 1728, y: 1147, width: 1928, height: 1055), agent: virtualDisplay, others: [mainDisplay]
+        ), "Expanding past an outer edge of the virtual display into void keeps restoration")
+        expect(AgentDisplayRestorePolicy.leftAgentDisplay(
+            CGRect(x: 1700, y: 1100, width: 700, height: 700), agent: virtualDisplay, others: [mainDisplay]
+        ), "Overlapping another display revokes admission and restoration")
+        expect(AgentDisplayRestorePolicy.leftAgentDisplay(
+            CGRect(x: 80, y: 80, width: 1160, height: 762), agent: virtualDisplay, others: [mainDisplay]
+        ), "Manual return to main display revokes admission and restoration")
+        expect(AgentDisplayRestorePolicy.leftAgentDisplay(
+            CGRect(x: 5000, y: 5000, width: 700, height: 700), agent: virtualDisplay, others: [mainDisplay]
+        ), "Moving completely off the virtual display revokes admission and restoration")
+        // Simulate macOS AppKit returning a stale/clamped size immediately after cross-display AXPosition.
+        var converge = AgentDisplayRestorePolicy.Convergence(target: restoreTarget, targetDisplay: mainDisplay, agentDisplay: virtualDisplay)
+        let stuckMain = CGRect(x: 190, y: 255, width: 1562, height: 1019)
+        let staleVirtual = CGRect(x: 1729, y: 1148, width: 1726, height: 1053)
+        expect(converge.observe(axFrame: stuckMain, cgFrame: staleVirtual) == .wait,
+               "Wait for WindowServer to commit the cross-display move before re-applying AXSize")
+        expect(converge.observe(axFrame: stuckMain, cgFrame: stuckMain) == .write([.size(restoreTarget.size), .position(restoreTarget.origin)]),
+               "Once WindowServer reflects the move, re-apply AXSize and AXPosition")
+        expect(converge.observe(axFrame: restoreTarget, cgFrame: restoreTarget) == .restored,
+               "Converges cleanly once the re-applied frame lands")
+        // Simulate app minSize clamping (including slight bottom-right corner overlap with the virtual display).
+        var clampedConv = AgentDisplayRestorePolicy.Convergence(target: restoreTarget, targetDisplay: mainDisplay, agentDisplay: virtualDisplay)
+        let minClamped = CGRect(x: 190, y: 255, width: 1600, height: 1000)
+        expect(clampedConv.observe(axFrame: minClamped, cgFrame: minClamped) == .write([.size(restoreTarget.size), .position(restoreTarget.origin)]),
+               "First corrective pass runs after commit")
+        expect(clampedConv.observe(axFrame: minClamped, cgFrame: minClamped) == .wait, "Wait one poll before second correction")
+        expect(clampedConv.observe(axFrame: minClamped, cgFrame: minClamped) == .write([.size(restoreTarget.size), .position(restoreTarget.origin)]),
+               "Second corrective pass confirms clamp")
+        expect(clampedConv.observe(axFrame: minClamped, cgFrame: minClamped) == .wait, "Confirm frame stays static after last correction")
+        expect(clampedConv.observe(axFrame: minClamped, cgFrame: minClamped) == .clamped(actual: minClamped),
+               "Static app-clamped window reports honest clamped verdict early")
+        // Anti-false-positive: a window stuck on the virtual display never reports restored or clamped.
+        var stranded = AgentDisplayRestorePolicy.Convergence(target: restoreTarget, targetDisplay: mainDisplay, agentDisplay: virtualDisplay)
+        var strandedVerdicts: [AgentDisplayRestorePolicy.Verdict] = []
+        for _ in 0..<12 { strandedVerdicts.append(stranded.observe(axFrame: staleVirtual, cgFrame: staleVirtual)) }
+        expect(!strandedVerdicts.contains(.restored) && !strandedVerdicts.contains(where: { if case .clamped = $0 { return true }; return false }),
+               "Window still on virtual display cannot be mistaken for restored or clamped")
+        // Offscreen saved frame restores on exact match without requiring overlap with mainDisplay.
+        let offscreenTarget = CGRect(x: -900, y: -400, width: 700, height: 500)
+        var offscreenConv = AgentDisplayRestorePolicy.Convergence(target: offscreenTarget, targetDisplay: mainDisplay, agentDisplay: virtualDisplay)
+        expect(offscreenConv.observe(axFrame: offscreenTarget, cgFrame: offscreenTarget) == .restored,
+               "Offscreen saved frame still converges immediately on match")
         var ledger = AgentDisplayLedger()
         expect(ledger.cleanupSteps.isEmpty, "Cleanup before creation is idempotent")
         try ledger.created(42)

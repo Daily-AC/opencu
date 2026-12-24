@@ -403,12 +403,14 @@ final class AgentDisplay {
     func externalReturns(frames: [UInt32: CGRect]? = nil) -> [Proposal] {
         var returned: [Proposal] = []
         guard let agentFrame else { return returned }
+        let otherDisplays = baseline.map(\.frame)
         for id in Array(admitted) {
             guard let target = targets[id] else { continue }
             if target.app.application.isTerminated {
                 admitted.remove(id); ledger.restored(id); continue
             }
-            if let frame = frames != nil ? frames?[id] : axRect(target.window), !agentFrame.contains(frame) {
+            if let frame = frames != nil ? frames?[id] : axRect(target.window),
+               AgentDisplayRestorePolicy.leftAgentDisplay(frame, agent: agentFrame, others: otherDisplays) {
                 admitted.remove(id); ledger.restored(id); returned.append(target)
             }
         }
@@ -451,17 +453,16 @@ final class AgentDisplay {
                 guard ProcessInfo.processInfo.systemUptime < deadline else {
                     throw OpenCUError("AGENT_DISPLAY_TIMEOUT", "Window restoration budget expired.")
                 }
-                if target.app.application.isTerminated { ledger.restored(saved.windowID); continue }
+                if target.app.application.isTerminated { ledger.restored(saved.windowID); admitted.remove(saved.windowID); continue }
                 let root = AXUIElementCreateApplication(target.app.pid)
                 AXUIElementSetMessagingTimeout(root, 0.5)
                 AXUIElementSetMessagingTimeout(target.window, 0.5)
                 let windows = axWindows(root)
                 var rawWindows: CFTypeRef?
                 let windowsError = AXUIElementCopyAttributeValue(root, kAXWindowsAttribute as CFString, &rawWindows)
-                if windowsError == .success, let exactWindows = rawWindows as? [AXUIElement],
-                   !exactWindows.contains(where: { CFEqual($0, target.window) }),
-                   let records = CGWindowListCopyWindowInfo(.optionIncludingWindow, saved.windowID) as? [Arguments],
-                   !records.contains(where: { ($0[kCGWindowNumber as String] as? UInt32) == saved.windowID }) {
+                let absentFromAX = windowsError == .noValue
+                    || (windowsError == .success && (rawWindows as? [AXUIElement]).map { !$0.contains { CFEqual($0, target.window) } } == true)
+                if absentFromAX && !windowExistsInWindowServer(saved.windowID) {
                     ledger.restored(saved.windowID); admitted.remove(saved.windowID); continue
                 }
                 guard windows.contains(where: { CFEqual($0, target.window) }),
@@ -469,17 +470,42 @@ final class AgentDisplay {
                       (try? resolveIdentity(target.window, pid: target.app.pid, frame: frame).id) == saved.windowID else {
                     throw OpenCUError("AGENT_DISPLAY_TARGET_LOST", "Original window identity cannot be verified; no replacement was moved.")
                 }
-                guard try displays().contains(where: { $0.id == saved.displayID }) else {
+                guard (axValue(target.window, kAXMinimizedAttribute) as? Bool) != true,
+                      (axValue(target.window, "AXFullScreen") as? Bool) != true else {
+                    throw OpenCUError("AGENT_DISPLAY_UNSUPPORTED_WINDOW", "Original window is minimized or full-screen and cannot be restored.")
+                }
+                guard let originalDisplay = try displays().first(where: { $0.id == saved.displayID }) else {
                     throw OpenCUError("AGENT_DISPLAY_ORIGINAL_DISPLAY_MISSING", "Original display is disconnected; no fallback placement was attempted.")
                 }
                 AXUIElementSetMessagingTimeout(target.window, 0.5)
-                try setFrame(target.window, saved.frame, shouldWrite: {
+                let checkDeadline = {
                     guard ProcessInfo.processInfo.systemUptime < deadline else {
                         throw OpenCUError("AGENT_DISPLAY_TIMEOUT", "Window restoration budget expired before the next write.")
                     }
-                })
-                try await settle(seconds: max(0, min(2, deadline - ProcessInfo.processInfo.systemUptime))) {
-                    axRect(target.window).map { AgentDisplayGeometry.close($0, saved.frame) } ?? false
+                }
+                try writeSteps(target.window, AgentDisplayRestorePolicy.initialWrites(current: frame, target: saved.frame),
+                               shouldWrite: checkDeadline)
+                let settleSeconds = max(0, min(2, deadline - ProcessInfo.processInfo.systemUptime))
+                var convergence = AgentDisplayRestorePolicy.Convergence(
+                    target: saved.frame, targetDisplay: originalDisplay.frame, agentDisplay: agentFrame
+                )
+                try await settle(seconds: settleSeconds) {
+                    if target.app.application.isTerminated { return true }
+                    let actual = axRect(target.window)
+                    let cgFrame = windowRecords(pid: target.app.pid, id: saved.windowID).first?.frame
+                    if actual == nil && cgFrame == nil && !windowExistsInWindowServer(saved.windowID) { return true }
+                    switch convergence.observe(axFrame: actual, cgFrame: cgFrame) {
+                    case .restored:
+                        return true
+                    case .wait:
+                        return false
+                    case .write(let steps):
+                        try writeSteps(target.window, steps, shouldWrite: checkDeadline)
+                        return false
+                    case .clamped(let actual):
+                        throw OpenCUError("AGENT_DISPLAY_RESTORE_CLAMPED",
+                            "Returned to display \(saved.displayID) at clamped frame \(formatRect(actual)) instead of requested \(formatRect(saved.frame)).")
+                    }
                 }
                 ledger.restored(saved.windowID); admitted.remove(saved.windowID)
             } catch { errors.append("Window \(saved.windowID): \(error.localizedDescription)") }
@@ -560,12 +586,25 @@ final class AgentDisplay {
 
     private func setFrame(_ window: AXUIElement, _ frame: CGRect, shouldWrite: (() throws -> Void)? = nil,
                           didWrite: ((String, AXError) -> Void)? = nil) throws {
-        var point = frame.origin, size = frame.size
         // Position first so the old display's bounds do not clamp a larger size.
-        for (attribute, value) in [(kAXPositionAttribute, AXValueCreate(.cgPoint, &point)),
-                                   (kAXSizeAttribute, AXValueCreate(.cgSize, &size)),
-                                   (kAXPositionAttribute, AXValueCreate(.cgPoint, &point))] {
+        try writeSteps(window, [.position(frame.origin), .size(frame.size), .position(frame.origin)],
+                       shouldWrite: shouldWrite, didWrite: didWrite)
+    }
+    private func writeSteps(_ window: AXUIElement, _ steps: [AgentDisplayRestorePolicy.Step],
+                            shouldWrite: (() throws -> Void)? = nil,
+                            didWrite: ((String, AXError) -> Void)? = nil) throws {
+        for step in steps {
             try shouldWrite?()
+            let attribute: String
+            let value: AXValue?
+            switch step {
+            case .position(var point):
+                attribute = kAXPositionAttribute
+                value = AXValueCreate(.cgPoint, &point)
+            case .size(var size):
+                attribute = kAXSizeAttribute
+                value = AXValueCreate(.cgSize, &size)
+            }
             guard let value else { throw OpenCUError("AGENT_DISPLAY_AX_FAILED", "Cannot encode AX frame.") }
             let result = AXUIElementSetAttributeValue(window, attribute as CFString, value)
             didWrite?(attribute, result)
@@ -573,6 +612,13 @@ final class AgentDisplay {
                 throw OpenCUError("AGENT_DISPLAY_AX_FAILED", "\(attribute) failed: \(result.rawValue). Original frame remains recorded for cleanup.")
             }
         }
+    }
+    private func windowExistsInWindowServer(_ id: CGWindowID) -> Bool {
+        guard let records = CGWindowListCopyWindowInfo(.optionIncludingWindow, id) as? [Arguments] else { return true }
+        return records.contains { ($0[kCGWindowNumber as String] as? UInt32) == id }
+    }
+    private func formatRect(_ rect: CGRect) -> String {
+        "(\(Int(rect.minX.rounded())), \(Int(rect.minY.rounded())), \(Int(rect.width.rounded()))x\(Int(rect.height.rounded())))"
     }
     private func exactWindowID(_ window: AXUIElement, pid: pid_t) -> CGWindowID? {
         var owner: pid_t = 0

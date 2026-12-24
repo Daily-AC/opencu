@@ -74,3 +74,17 @@ test('opaque background opt-in is fail-closed outside agent_desktop and armed wi
   assert.match(input, /opaqueFocusLatch\.checkActiveTrip/);
   assert.match(input, /opaqueFocusLatch\.guardOpaqueAction/);
 });
+
+test('window restoration shrinks before crossing, converges after move, and guards abnormal or clamped windows', async () => {
+  const display = await source('AgentDisplay');
+  const restore = display.slice(display.indexOf('func restore('), display.indexOf('func destroy()'));
+  assert.match(restore, /AgentDisplayRestorePolicy\.initialWrites/);
+  assert.match(restore, /AgentDisplayRestorePolicy\.Convergence/);
+  assert.match(restore, /kAXMinimizedAttribute/);
+  assert.match(restore, /AXFullScreen/);
+  assert.match(restore, /AGENT_DISPLAY_RESTORE_CLAMPED/);
+  const returns = display.slice(display.indexOf('func externalReturns('), display.indexOf('func sampleFrames('));
+  assert.match(returns, /AgentDisplayRestorePolicy\.leftAgentDisplay/);
+  const contains = display.slice(display.indexOf('func contains('), display.indexOf('func requireAdmitted('));
+  assert.match(contains, /agentFrame\.contains\(frame\)/);
+});
