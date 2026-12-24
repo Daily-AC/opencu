@@ -225,6 +225,60 @@ struct OpenCUChangeWatcherChecks {
         let insideEval = roiGate.evaluate(insideChange)
         try expect(insideEval.changed && insideEval.mad > 0.1, "Change inside ROI wakes immediately", counter: &c)
 
+        // 8x8 TILE-AWARE LOCAL CHANGE GATING (light-mode desktop UI transitions < 1% full MAD)
+        // Positive A: light-mode chat room highlight across 2x2 tiles (~0.45% full MAD)
+        let roomSwitch = makeFrameWithRect(base: 240, rectValue: 212, x0: 2, y0: 20, w: 36, h: 22)
+        let roomDiff = FrameGate.evaluateDiff(baseCanvas, roomSwitch, threshold: FrameGate.defaultThreshold)
+        try expect(roomDiff.mad > 0.004 && roomDiff.mad < FrameGate.defaultThreshold,
+                   "Light-mode room switch has full MAD ~0.45% < 1% (\(roomDiff.mad))", counter: &c)
+        try expect(roomDiff.changed && roomDiff.changedTiles >= 2,
+                   "8x8 tile-aware FrameGate detects light-mode room switch (\(roomDiff.changedTiles) dirty tiles)", counter: &c)
+
+        // Positive B: light-mode composer focus ring (thin border across 6 horizontal tiles, ~0.37% full MAD)
+        var focusPixels = baseCanvas.pixels
+        for x in 44..<156 {
+            focusPixels[80 * 160 + x] = 170
+            focusPixels[99 * 160 + x] = 170
+        }
+        for y in 80..<100 {
+            focusPixels[y * 160 + 44] = 170
+            focusPixels[y * 160 + 155] = 170
+        }
+        let focusRing = try LumaFrame(width: 160, height: 120, pixels: focusPixels)
+        let focusDiff = FrameGate.evaluateDiff(baseCanvas, focusRing, threshold: FrameGate.defaultThreshold)
+        try expect(focusDiff.mad > 0.003 && focusDiff.mad < 0.005,
+                   "Composer focus ring stays ~0.37% full MAD (\(focusDiff.mad))", counter: &c)
+        try expect(focusDiff.changed && focusDiff.changedTiles >= 2,
+                   "8x8 tile-aware FrameGate catches composer focus ring (\(focusDiff.changedTiles) dirty tiles)", counter: &c)
+
+        // Positive C: short text paste across 2 tiles (~0.22% full MAD)
+        let shortText = makeFrameWithRect(base: 240, rectValue: 190, x0: 44, y0: 80, w: 36, h: 6)
+        let shortDiff = FrameGate.evaluateDiff(baseCanvas, shortText, threshold: FrameGate.defaultThreshold)
+        try expect(shortDiff.mad >= 0.002 && shortDiff.mad < 0.003,
+                   "Short text edit has full MAD ~0.22% (\(shortDiff.mad))", counter: &c)
+        try expect(shortDiff.changed && shortDiff.changedTiles == 2,
+                   "8x8 tile-aware FrameGate catches ~0.22% 2-tile short text edit (\(shortDiff.changedTiles) tiles)", counter: &c)
+
+        // Verify ChangeGate exposes tile-aware detection cleanly
+        var localGate = FrameGate.ChangeGate(threshold: FrameGate.defaultThreshold)
+        localGate.seed(baseCanvas)
+        try expect(!localGate.evaluate(baseCanvas).changed && localGate.lastChangedTiles == 0,
+                   "Static frame produces 0 false wakes and 0 dirty tiles", counter: &c)
+        let singleTileCaret = makeFrameWithRect(base: 240, rectValue: 20, x0: 42, y0: 78, w: 2, h: 10)
+        try expect(!localGate.evaluate(singleTileCaret).changed && localGate.lastChangedTiles <= 1,
+                   "Single-tile blinking caret produces 0 false wakes (\(localGate.lastChangedTiles) tiles)", counter: &c)
+        try expect(localGate.evaluate(shortText).changed && localGate.lastChangedTiles >= 2,
+                   "ChangeGate wakes on 2-tile ~0.22% short text edit", counter: &c)
+        try expect(localGate.evaluate(roomSwitch).changed && localGate.lastChangedTiles >= 2,
+                   "ChangeGate wakes on multi-tile ~0.45% room switch", counter: &c)
+
+        // Counterexample: custom high threshold is strictly respected (does NOT wake on subtle 0.22%-0.62% changes)
+        var strictGate = FrameGate.ChangeGate(threshold: 0.05)
+        strictGate.seed(baseCanvas)
+        try expect(!strictGate.evaluate(shortText).changed, "Custom high threshold (5%) ignores 0.22% short text", counter: &c)
+        try expect(!strictGate.evaluate(focusRing).changed, "Custom high threshold (5%) ignores 0.37% focus ring", counter: &c)
+        try expect(!strictGate.evaluate(roomSwitch).changed, "Custom high threshold (5%) ignores 0.45% room switch", counter: &c)
+
         // SETTLE GATE: blinking caret does not break quiet window, real animation does
         var settleGate = FrameGate.SettleGate(threshold: 0.01, settleMs: 300, requireChange: true)
         settleGate.seed(baseCanvas, atMs: 0)
@@ -237,6 +291,31 @@ struct OpenCUChangeWatcherChecks {
         try expect(!settleGate.evaluate(shiftedWithCaret, atMs: 600).settled, "Still before 300ms settle window (quiet=200ms)", counter: &c)
         let settled = settleGate.evaluate(shiftedWithCaret, atMs: 710)
         try expect(settled.settled && settled.quietMs >= 300, "Settles after 300ms quiet even with blinking caret (<1% MAD)", counter: &c)
+
+        // SETTLE GATE + 8x8 TILE-AWARE LOCAL MOTION: ongoing <1% multi-tile updates must NOT settle early, then settle once quiet
+        var localSettle = FrameGate.SettleGate(threshold: 0.01, settleMs: 300, requireChange: true)
+        localSettle.seed(baseCanvas, atMs: 0)
+        try expect(!localSettle.evaluate(singleTileCaret, atMs: 350).settled,
+                   "requireChange=true does not settle on single-tile caret", counter: &c)
+        let localStep1 = localSettle.evaluate(shortText, atMs: 400)
+        try expect(!localStep1.settled && localStep1.quietMs == 0 && localSettle.sawChange,
+                   "Subtle 2-tile change (~0.22% MAD) marks motion and resets SettleGate at t=400", counter: &c)
+        // Second subtle multi-tile update at t=580 (still < 1% MAD) extends motion and prevents settling at t=700!
+        var textStep2Px = shortText.pixels
+        for y in 80..<86 { for x in 80..<116 { textStep2Px[y * 160 + x] = 190 } }
+        let shortTextStep2 = try LumaFrame(width: 160, height: 120, pixels: textStep2Px)
+        let localStep2 = localSettle.evaluate(shortTextStep2, atMs: 580)
+        try expect(!localStep2.settled && localStep2.quietMs == 0,
+                   "Continued subtle 2-tile update at t=580 prevents premature settle", counter: &c)
+        try expect(!localSettle.evaluate(shortTextStep2, atMs: 750).settled,
+                   "Does not settle at t=750 (only 170ms since t=580 local update)", counter: &c)
+        // Blinking single-tile caret after typing finishes does not block settling at t=890 (quiet=310ms >= 300ms)
+        var step2PlusCaretPx = shortTextStep2.pixels
+        for y in 78..<88 { for x in 122..<124 { step2PlusCaretPx[y * 160 + x] = 20 } }
+        let step2PlusCaret = try LumaFrame(width: 160, height: 120, pixels: step2PlusCaretPx)
+        let localSettled = localSettle.evaluate(step2PlusCaret, atMs: 890)
+        try expect(localSettled.settled && localSettled.quietMs >= 300,
+                   "Settles cleanly after local 2+ tile changes stop (quiet=\(Int(localSettled.quietMs))ms)", counter: &c)
 
         // CoreGraphics offscreen CGImage downscaleToLuma check (in-memory only, zero GUI)
         let colorSpace = CGColorSpaceCreateDeviceRGB()
@@ -984,6 +1063,19 @@ struct OpenCUChangeWatcherChecks {
         } else {
             throw OpenCUError("TEST_FAILED", "Expected regionChanged guard .failed when unchanged")
         }
+        let lightBase = LumaFrame.solid(240)
+        let lightLocalSwitch = makeFrameWithRect(base: 240, rectValue: 212, x0: 2, y0: 20, w: 36, h: 22)
+        if case .passed = lumaGuard.evaluate(ocrLines: nil, lumaBaseline: lightBase, lumaCurrent: lightLocalSwitch, windowSize: winSize) {
+            c += 1
+        } else {
+            throw OpenCUError("TEST_FAILED", "Expected regionChanged guard .passed on 8x8 tile-aware light-mode local change")
+        }
+        let lightCaretOnly = makeFrameWithRect(base: 240, rectValue: 20, x0: 42, y0: 78, w: 2, h: 10)
+        if case .failed(let reason, _, _) = lumaGuard.evaluate(ocrLines: nil, lumaBaseline: lightBase, lumaCurrent: lightCaretOnly, windowSize: winSize) {
+            try expect(reason == "region_unchanged", "regionChanged guard ignores single-tile blinking caret", counter: &c)
+        } else {
+            throw OpenCUError("TEST_FAILED", "Expected regionChanged guard .failed on single-tile caret")
+        }
 
         // 3. BatchRunner preflight: blind later coords still blocked; guarded later coords allowed ONLY with fresh screenshot; ocrTarget needs no screenshot
         let guardedSteps = try BatchStep.parseSteps([
@@ -1105,7 +1197,7 @@ struct OpenCUChangeWatcherChecks {
         let iterations = 1000
 
         // Warmup
-        for _ in 0..<50 { _ = FrameGate.computeMAD(frameA, frameB) }
+        for _ in 0..<50 { _ = FrameGate.evaluateDiff(frameA, frameB) }
 
         let rssBefore = currentResidentKB()
         var samplesNs = [UInt64]()
@@ -1114,7 +1206,7 @@ struct OpenCUChangeWatcherChecks {
         let totalStart = DispatchTime.now().uptimeNanoseconds
         for _ in 0..<iterations {
             let t0 = DispatchTime.now().uptimeNanoseconds
-            acc += FrameGate.computeMAD(frameA, frameB)
+            acc += FrameGate.evaluateDiff(frameA, frameB).mad
             let t1 = DispatchTime.now().uptimeNanoseconds
             samplesNs.append(t1 &- t0)
         }

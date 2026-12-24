@@ -183,14 +183,14 @@ struct StepGuard: Equatable {
                 return .failed(reason: "luma_unavailable", message: "Visual luma frame was unavailable to verify regionChanged.", details: [:])
             }
             let roi = normalizedROI(for: windowSize)
-            let mad = FrameGate.computeMAD(baseline, current, roi: roi)
-            if mad < threshold {
-                let pct = String(format: "%.2f%%", mad * 100.0)
+            let diff = FrameGate.evaluateDiff(baseline, current, threshold: threshold, roi: roi)
+            if !diff.changed {
+                let pct = String(format: "%.2f%%", diff.mad * 100.0)
                 let threshPct = String(format: "%.2f%%", threshold * 100.0)
                 return .failed(
                     reason: "region_unchanged",
-                    message: "Expected visual change in guarded region, but luma MAD was \(pct) (< \(threshPct)).",
-                    details: ["mad": mad, "threshold": threshold]
+                    message: "Expected visual change in guarded region, but luma MAD was \(pct) (< \(threshPct), \(diff.changedTiles)/\(diff.totalTiles) dirty tiles).",
+                    details: ["mad": diff.mad, "threshold": threshold, "changedTiles": diff.changedTiles]
                 )
             }
         }

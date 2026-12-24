@@ -340,6 +340,157 @@ enum FrameGate {
     /// ignoring sub-1% noise such as blinking carets or ticking clocks.
     static let defaultThreshold: Double = 0.01
     static let defaultSettleMs: Double = 300.0
+    /// 8x8 local tile grid (64 tiles; 20x15 px per tile on 160x120 frames) catches
+    /// localized light-mode UI transitions (e.g. 0.2%-0.6% full-frame MAD) while
+    /// ignoring single-tile noise and tiny blinking carets.
+    static let tileGridCols: Int = 8
+    static let tileGridRows: Int = 8
+    static let defaultTileThresholdMultiplier: Double = 2.0
+    static let defaultLocalMinMADMultiplier: Double = 0.15
+    static let defaultMinChangedTiles: Int = 2
+
+    struct DiffMetrics: Equatable {
+        let mad: Double
+        let changedTiles: Int
+        let totalTiles: Int
+        let maxTileMAD: Double
+        let tileThreshold: Double
+        let changed: Bool
+    }
+
+    static func tileThreshold(for threshold: Double) -> Double {
+        min(1.0, threshold * defaultTileThresholdMultiplier)
+    }
+
+    static func localMinMAD(for threshold: Double) -> Double {
+        threshold * defaultLocalMinMADMultiplier
+    }
+
+    /// Evaluates full-ROI luma MAD together with an 8x8 tile grid in one pass.
+    /// Triggers when `fullMAD >= threshold`, OR when at least `minChangedTiles`
+    /// tiles exceed `tileThreshold(for: threshold)` and aggregate `fullMAD`
+    /// clears `localMinMAD(for: threshold)` (suppressing boundary-straddling
+    /// blinking carets and single-tile clock ticks while catching light-mode
+    /// room switches, focus rings, and short text edits).
+    static func evaluateDiff(
+        _ a: LumaFrame,
+        _ b: LumaFrame,
+        threshold: Double = defaultThreshold,
+        roi: NormalizedROI? = nil,
+        minChangedTiles: Int = defaultMinChangedTiles
+    ) -> DiffMetrics {
+        let totalTiles = tileGridCols * tileGridRows
+        let tThreshold = tileThreshold(for: threshold)
+        guard a.width == b.width, a.height == b.height, a.width > 0, a.height > 0 else {
+            return DiffMetrics(
+                mad: 1.0,
+                changedTiles: totalTiles,
+                totalTiles: totalTiles,
+                maxTileMAD: 1.0,
+                tileThreshold: tThreshold,
+                changed: true
+            )
+        }
+
+        let x0: Int
+        let y0: Int
+        let x1: Int
+        let y1: Int
+        if let roi, !roi.isFullFrame {
+            x0 = max(0, min(a.width - 1, Int((roi.x * Double(a.width)).rounded(.down))))
+            y0 = max(0, min(a.height - 1, Int((roi.y * Double(a.height)).rounded(.down))))
+            x1 = max(x0 + 1, min(a.width, Int(((roi.x + roi.width) * Double(a.width)).rounded(.up))))
+            y1 = max(y0 + 1, min(a.height, Int(((roi.y + roi.height) * Double(a.height)).rounded(.up))))
+        } else {
+            x0 = 0
+            y0 = 0
+            x1 = a.width
+            y1 = a.height
+        }
+
+        let roiW = x1 - x0
+        let roiH = y1 - y0
+        let totalPixels = roiW * roiH
+        guard totalPixels > 0 else {
+            return DiffMetrics(mad: 0.0, changedTiles: 0, totalTiles: 0, maxTileMAD: 0.0, tileThreshold: tThreshold, changed: false)
+        }
+
+        // Regions smaller than the 8x8 grid fall back to pure MAD without tile subdivision.
+        guard roiW >= tileGridCols, roiH >= tileGridRows else {
+            let mad = computeMAD(a, b, roi: roi)
+            return DiffMetrics(
+                mad: mad,
+                changedTiles: 0,
+                totalTiles: 0,
+                maxTileMAD: mad,
+                tileThreshold: tThreshold,
+                changed: mad >= threshold
+            )
+        }
+
+        var totalSum: UInt64 = 0
+        var changedTiles = 0
+        var maxTileMAD = 0.0
+
+        a.pixels.withUnsafeBufferPointer { bufA in
+            b.pixels.withUnsafeBufferPointer { bufB in
+                guard let pA = bufA.baseAddress, let pB = bufB.baseAddress else { return }
+                let stride = a.width
+                for tileRow in 0..<tileGridRows {
+                    let ty0 = y0 &+ (tileRow &* roiH) / tileGridRows
+                    let ty1 = y0 &+ ((tileRow &+ 1) &* roiH) / tileGridRows
+                    for tileCol in 0..<tileGridCols {
+                        let tx0 = x0 &+ (tileCol &* roiW) / tileGridCols
+                        let tx1 = x0 &+ ((tileCol &+ 1) &* roiW) / tileGridCols
+                        let tileW = tx1 &- tx0
+                        let tilePixels = tileW &* (ty1 &- ty0)
+                        guard tilePixels > 0 else { continue }
+                        var tileSum: UInt64 = 0
+                        let limit = tileW & ~3
+                        for row in ty0..<ty1 {
+                            let rowStart = row &* stride &+ tx0
+                            var col = 0
+                            while col < limit {
+                                let idx = rowStart &+ col
+                                let d0 = Int(pA[idx]) &- Int(pB[idx]); let m0 = d0 >> 63
+                                let d1 = Int(pA[idx &+ 1]) &- Int(pB[idx &+ 1]); let m1 = d1 >> 63
+                                let d2 = Int(pA[idx &+ 2]) &- Int(pB[idx &+ 2]); let m2 = d2 >> 63
+                                let d3 = Int(pA[idx &+ 3]) &- Int(pB[idx &+ 3]); let m3 = d3 >> 63
+                                tileSum &+= UInt64((d0 ^ m0) &- m0)
+                                    &+ UInt64((d1 ^ m1) &- m1)
+                                    &+ UInt64((d2 ^ m2) &- m2)
+                                    &+ UInt64((d3 ^ m3) &- m3)
+                                col &+= 4
+                            }
+                            while col < tileW {
+                                let idx = rowStart &+ col
+                                let d = Int(pA[idx]) &- Int(pB[idx])
+                                let m = d >> 63
+                                tileSum &+= UInt64((d ^ m) &- m)
+                                col &+= 1
+                            }
+                        }
+                        totalSum &+= tileSum
+                        let tileMAD = Double(tileSum) / (Double(tilePixels) * 255.0)
+                        if tileMAD > maxTileMAD { maxTileMAD = tileMAD }
+                        if tileMAD >= tThreshold { changedTiles &+= 1 }
+                    }
+                }
+            }
+        }
+
+        let fullMAD = Double(totalSum) / (Double(totalPixels) * 255.0)
+        let changed = fullMAD >= threshold
+            || (changedTiles >= minChangedTiles && fullMAD >= localMinMAD(for: threshold))
+        return DiffMetrics(
+            mad: fullMAD,
+            changedTiles: changedTiles,
+            totalTiles: totalTiles,
+            maxTileMAD: maxTileMAD,
+            tileThreshold: tThreshold,
+            changed: changed
+        )
+    }
 
     /// Computes normalized Mean Absolute Difference in [0.0, 1.0] between two
     /// same-sized luma frames (optionally restricted to a normalized sub-ROI).
@@ -491,6 +642,8 @@ enum FrameGate {
         let threshold: Double
         let roi: NormalizedROI?
         private(set) var lastMAD: Double = 0
+        private(set) var lastChangedTiles: Int = 0
+        private(set) var lastMaxTileMAD: Double = 0
 
         init(threshold: Double = FrameGate.defaultThreshold, roi: NormalizedROI? = nil) {
             self.threshold = threshold
@@ -500,17 +653,23 @@ enum FrameGate {
         mutating func seed(_ frame: LumaFrame) {
             baseline = frame
             lastMAD = 0
+            lastChangedTiles = 0
+            lastMaxTileMAD = 0
         }
 
         mutating func evaluate(_ frame: LumaFrame) -> (changed: Bool, mad: Double) {
             guard let baseline else {
                 self.baseline = frame
                 lastMAD = 0
+                lastChangedTiles = 0
+                lastMaxTileMAD = 0
                 return (false, 0)
             }
-            let mad = FrameGate.computeMAD(baseline, frame, roi: roi)
-            lastMAD = mad
-            return (mad >= threshold, mad)
+            let diff = FrameGate.evaluateDiff(baseline, frame, threshold: threshold, roi: roi)
+            lastMAD = diff.mad
+            lastChangedTiles = diff.changedTiles
+            lastMaxTileMAD = diff.maxTileMAD
+            return (diff.changed, diff.mad)
         }
     }
 
@@ -523,6 +682,8 @@ enum FrameGate {
         private(set) var lastMotionMs: Double?
         private(set) var sawChange: Bool = false
         private(set) var lastMAD: Double = 0
+        private(set) var lastChangedTiles: Int = 0
+        private(set) var lastMaxTileMAD: Double = 0
 
         init(
             threshold: Double = FrameGate.defaultThreshold,
@@ -540,6 +701,8 @@ enum FrameGate {
             anchor = frame
             lastMotionMs = nowMs
             lastMAD = 0
+            lastChangedTiles = 0
+            lastMaxTileMAD = 0
         }
 
         mutating func evaluate(_ frame: LumaFrame, atMs nowMs: Double) -> (settled: Bool, mad: Double, quietMs: Double) {
@@ -547,19 +710,21 @@ enum FrameGate {
                 seed(frame, atMs: nowMs)
                 return (false, 0, 0)
             }
-            let mad = FrameGate.computeMAD(anchor, frame, roi: roi)
-            lastMAD = mad
-            if mad >= threshold {
-                // Visual shift above threshold: advance anchor and reset settle timer.
+            let diff = FrameGate.evaluateDiff(anchor, frame, threshold: threshold, roi: roi)
+            lastMAD = diff.mad
+            lastChangedTiles = diff.changedTiles
+            lastMaxTileMAD = diff.maxTileMAD
+            if diff.changed {
+                // Visual shift above full or 8x8 local tile gate: advance anchor and reset settle timer.
                 self.anchor = frame
                 self.lastMotionMs = nowMs
                 self.sawChange = true
-                return (false, mad, 0)
+                return (false, diff.mad, 0)
             }
-            // Sub-threshold noise (e.g. blinking caret < 1% MAD): keep anchor and continue quiet clock.
+            // Sub-threshold noise (e.g. blinking caret or single-tile clock): keep anchor and continue quiet clock.
             let quietMs = max(0, nowMs - lastMotion)
             let settled = (!requireChange || sawChange) && quietMs >= settleMs
-            return (settled, mad, quietMs)
+            return (settled, diff.mad, quietMs)
         }
     }
 }
@@ -1151,11 +1316,19 @@ struct ChangeWatcherStateMachine {
                         if evaluation.changed {
                             let pct = String(format: "%.2f%%", evaluation.mad * 100.0)
                             let threshPct = String(format: "%.2f%%", gate.threshold * 100.0)
+                            let totalTiles = FrameGate.tileGridCols * FrameGate.tileGridRows
+                            let summary = evaluation.mad >= gate.threshold
+                                ? "Visual region changed (luma MAD \(pct) >= \(threshPct))"
+                                : "Visual region changed locally (\(gate.lastChangedTiles)/\(totalTiles) tiles, luma MAD \(pct))"
                             return latch(WaitMatch(
                                 reason: "region_changed",
-                                deltaSummary: "Visual region changed (luma MAD \(pct) >= \(threshPct))",
+                                deltaSummary: summary,
                                 matchedAtMs: probe.timestampMs,
-                                detail: ["mad": String(format: "%.5f", evaluation.mad), "threshold": String(format: "%.5f", gate.threshold)]
+                                detail: [
+                                    "mad": String(format: "%.5f", evaluation.mad),
+                                    "threshold": String(format: "%.5f", gate.threshold),
+                                    "changedTiles": String(gate.lastChangedTiles),
+                                ]
                             ))
                         }
                     }
